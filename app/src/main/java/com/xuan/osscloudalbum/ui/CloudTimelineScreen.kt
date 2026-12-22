@@ -101,6 +101,7 @@ private sealed interface TimelineGridEntry {
     val anchorMillis: Long
 
     data class DateHeader(
+        val dayKey: Long,
         val title: String,
         val count: Int,
         val dayKeys: Set<String>,
@@ -198,13 +199,14 @@ fun CloudTimelineScreen(
             val dayKey = FormatUtils.epochDayKey(item.takenAtMillis)
             byEpochDay.getOrPut(dayKey) { mutableListOf() }.add(item to idx)
         }
-        for ((_, itemsWithIdx) in byEpochDay) {
+        for ((dayKey, itemsWithIdx) in byEpochDay) {
             itemsWithIdx.sortByDescending { it.first.takenAtMillis }
             val newestInDayMillis = itemsWithIdx.first().first.takenAtMillis
             val dateTitle = FormatUtils.formatTimelineDateHeader(newestInDayMillis)
             val dayKeySet = itemsWithIdx.mapTo(HashSet(itemsWithIdx.size)) { it.first.objectKey }
             list.add(
                 TimelineGridEntry.DateHeader(
+                    dayKey = dayKey,
                     title = dateTitle,
                     count = itemsWithIdx.size,
                     dayKeys = dayKeySet,
@@ -363,7 +365,7 @@ fun CloudTimelineScreen(
                     count = timelineEntries.size,
                     key = { idx ->
                         when (val e = timelineEntries.getOrNull(idx)) {
-                            is TimelineGridEntry.DateHeader -> "hdr_${e.anchorMillis}_${e.title}"
+                            is TimelineGridEntry.DateHeader -> "hdr_day_${e.dayKey}"
                             is TimelineGridEntry.MediaCell -> "${e.item.bucketName}|${e.item.objectKey}"
                             null -> "empty_$idx"
                         }

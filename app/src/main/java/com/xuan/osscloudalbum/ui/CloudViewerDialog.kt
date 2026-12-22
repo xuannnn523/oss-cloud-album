@@ -186,6 +186,11 @@ fun CloudViewerOverlay(
     )
 
     val currentPageIdx = pagerState.currentPage.coerceIn(0, safeMaxIndex)
+    LaunchedEffect(items.size) {
+        if (items.isNotEmpty() && pagerState.currentPage >= items.size) {
+            pagerState.scrollToPage((items.size - 1).coerceAtLeast(0))
+        }
+    }
     val currentItem = items.getOrNull(currentPageIdx)
     if (currentItem == null) {
         LaunchedEffect(Unit) { onDismiss() }

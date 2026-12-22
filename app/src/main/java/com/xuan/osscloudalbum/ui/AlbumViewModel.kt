@@ -697,34 +697,40 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
         val cfg = ossConfig.value
         val wasLastItemInView = filteredCloudObjects.value.size <= 1
         viewModelScope.launch {
-            val res = ossClient.deleteCloudObject(cfg, item.primary.objectKey)
-            val comp = item.companionLiveVideo
-            if (comp != null) {
-                ossClient.deleteCloudObject(cfg, comp.objectKey)
+            try {
+                val res = ossClient.deleteCloudObject(cfg, item.primary.objectKey)
+                val comp = item.companionLiveVideo
+                if (comp != null) {
+                    ossClient.deleteCloudObject(cfg, comp.objectKey)
+                }
+                res.fold(
+                    onSuccess = {
+                        if (wasLastItemInView) {
+                            // Close viewer BEFORE DB emission empties the list so Pager never renders 0 items
+                            _viewerInitialIndex.value = null
+                            onDeleted()
+                        }
+                        val keysToDelete = buildList {
+                            add(item.primary.objectKey)
+                            comp?.let { add(it.objectKey) }
+                        }
+                        withContext(Dispatchers.IO) {
+                            mediaDao.deleteCloudObjectsBatch(item.bucketName, keysToDelete)
+                            mediaDao.deleteSyncedByKeysBatch(item.bucketName, keysToDelete)
+                        }
+                        navigateBackIfCurrentFolderEmptied(item.bucketName)
+                        _events.tryEmit("已从云端删除：${item.fileName}")
+                        if (!wasLastItemInView) {
+                            onDeleted()
+                        }
+                    },
+                    onFailure = { err ->
+                        _events.tryEmit(err.message ?: "删除失败")
+                    },
+                )
+            } catch (e: Exception) {
+                _events.tryEmit("删除失败：${e.message ?: "未知异常"}")
             }
-            res.fold(
-                onSuccess = {
-                    if (wasLastItemInView) {
-                        // Close viewer BEFORE DB emission empties the list so Pager never renders 0 items
-                        _viewerInitialIndex.value = null
-                        onDeleted()
-                    }
-                    mediaDao.deleteCloudObject(item.bucketName, item.primary.objectKey)
-                    mediaDao.deleteSyncedByKey(item.bucketName, item.primary.objectKey)
-                    if (comp != null) {
-                        mediaDao.deleteCloudObject(comp.bucketName, comp.objectKey)
-                        mediaDao.deleteSyncedByKey(comp.bucketName, comp.objectKey)
-                    }
-                    navigateBackIfCurrentFolderEmptied(item.bucketName)
-                    _events.tryEmit("已从云端删除：${item.fileName}")
-                    if (!wasLastItemInView) {
-                        onDeleted()
-                    }
-                },
-                onFailure = { err ->
-                    _events.tryEmit(err.message ?: "删除失败")
-                },
-            )
         }
     }
 
@@ -777,17 +783,20 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val cfg = ossConfig.value
+        val snapshot = items.toList()
+        _viewerInitialIndex.value = null
         onStarted()
         batchOpJob = viewModelScope.launch {
             _batchCloudOpState.value = BatchCloudOpState(
                 isRunning = true,
                 actionLabel = "删除中",
-                totalCount = items.size,
+                totalCount = snapshot.size,
             )
             var okCount = 0
             var failCount = 0
+            val deletedKeysByBucket = HashMap<String, MutableList<String>>()
             try {
-                for ((idx, item) in items.withIndex()) {
+                for ((idx, item) in snapshot.withIndex()) {
                     _batchCloudOpState.value = _batchCloudOpState.value.copy(
                         currentFileName = item.fileName,
                         processedCount = idx,
@@ -798,11 +807,13 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
                         ossClient.deleteCloudObject(cfg, comp.objectKey)
                     }
                     if (res1.isSuccess) {
-                        mediaDao.deleteCloudObject(item.bucketName, item.primary.objectKey)
-                        mediaDao.deleteSyncedByKey(item.bucketName, item.primary.objectKey)
+                        deletedKeysByBucket
+                            .getOrPut(item.bucketName) { mutableListOf() }
+                            .add(item.primary.objectKey)
                         if (comp != null) {
-                            mediaDao.deleteCloudObject(comp.bucketName, comp.objectKey)
-                            mediaDao.deleteSyncedByKey(comp.bucketName, comp.objectKey)
+                            deletedKeysByBucket
+                                .getOrPut(comp.bucketName) { mutableListOf() }
+                                .add(comp.objectKey)
                         }
                         okCount++
                     } else {
@@ -814,12 +825,25 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
                         failedCount = failCount,
                     )
                 }
-                _viewerInitialIndex.value = null
-                navigateBackIfCurrentFolderEmptied(cfg.bucketName)
                 _events.tryEmit(
                     "已从云端删除 $okCount 项" + if (failCount > 0) "，失败 $failCount 项" else ""
                 )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit("批量删除中断：${e.message ?: "未知异常"}")
             } finally {
+                if (deletedKeysByBucket.isNotEmpty()) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                        for ((bucket, keys) in deletedKeysByBucket) {
+                            keys.chunked(200).forEach { chunk ->
+                                mediaDao.deleteCloudObjectsBatch(bucket, chunk)
+                                mediaDao.deleteSyncedByKeysBatch(bucket, chunk)
+                            }
+                        }
+                        navigateBackIfCurrentFolderEmptied(cfg.bucketName)
+                    }
+                }
                 _batchCloudOpState.value = BatchCloudOpState()
             }
         }

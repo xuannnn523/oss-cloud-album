@@ -70,7 +70,9 @@ fun <K : Any> Modifier.photoGridDragSelect(
 
     return this.pointerInput(gridState) {
         val touchSlop = viewConfiguration.touchSlop
-        val longPressTimeoutMs = 340L
+        val longPressTimeoutMs = 260L
+        val holdJitterTolerancePx = touchSlop * 1.5f
+        val fastSlideSlopPx = touchSlop * 0.7f
 
         fun findSelectableItemIndexAt(pos: Offset, allowNearestFallback: Boolean): Int? {
             val layout = gridState.layoutInfo
@@ -138,7 +140,8 @@ fun <K : Any> Modifier.photoGridDragSelect(
         }
 
         awaitEachGesture {
-            val down = awaitFirstDown(requireUnconsumed = false)
+            // Listen on Initial pass so we ALWAYS intercept slide-select before LazyVerticalGrid scroll steals it
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             if (down.isConsumed) return@awaitEachGesture
 
             val anchorIndex = findSelectableItemIndexAt(down.position, allowNearestFallback = false)
@@ -152,8 +155,8 @@ fun <K : Any> Modifier.photoGridDragSelect(
             var abortedToNormalGesture = false
 
             // Phase 1: Wait up to `longPressTimeoutMs` for either:
-            // - Horizontal slide when already in selection mode -> immediate lock!
-            // - Vertical scroll or 2nd finger pinch -> abort cleanly so grid scrolls!
+            // - Horizontal / diagonal slide when already in selection mode -> immediate lock!
+            // - Clear vertical scroll or 2nd finger pinch -> abort cleanly so grid scrolls!
             // - Stationary hold reaching timeout -> long-press lock!
             val preLockResult = withTimeoutOrNull(longPressTimeoutMs) {
                 while (true) {
@@ -171,11 +174,13 @@ fun <K : Any> Modifier.photoGridDragSelect(
                     val dx = currentPos.x - downPos.x
                     val dy = currentPos.y - downPos.y
                     val dist = Offset(dx, dy).getDistance()
-                    if (dist > touchSlop) {
-                        if (latestIsSelectionMode && abs(dx) > abs(dy) * 1.15f) {
-                            // Instant horizontal slide-to-select in selection mode!
+                    val activeSlop = if (latestIsSelectionMode) fastSlideSlopPx else holdJitterTolerancePx
+                    if (dist > activeSlop) {
+                        if (latestIsSelectionMode && abs(dx) > abs(dy) * 0.65f) {
+                            // Instant horizontal / diagonal slide-to-select in selection mode!
                             change.consume()
                             dragLocked = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             break
                         } else {
                             // Normal vertical grid scroll

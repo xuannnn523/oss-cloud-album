@@ -214,8 +214,10 @@ fun BoxScope.TimelineFastScroller(
 
     val currentDateText by remember(activeItemIndex, totalItems, contentKey) {
         derivedStateOf {
-            val millis = latestDateMillisForItem(activeItemIndex)
-                ?: latestDateMillisForItem((activeItemIndex + 1).coerceAtMost(totalItems - 1))
+            if (totalItems <= 0) return@derivedStateOf ""
+            val maxIdx = (totalItems - 1).coerceAtLeast(0)
+            val millis = latestDateMillisForItem(activeItemIndex.coerceIn(0, maxIdx))
+                ?: latestDateMillisForItem((activeItemIndex + 1).coerceIn(0, maxIdx))
             millis?.let { FormatUtils.formatFastScrollBubbleDate(it) } ?: ""
         }
     }

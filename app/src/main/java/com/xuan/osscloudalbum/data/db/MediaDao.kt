@@ -27,6 +27,9 @@ interface MediaDao {
     @Query("DELETE FROM synced_media WHERE bucketName = :bucketName AND objectKey = :objectKey")
     suspend fun deleteSyncedByKey(bucketName: String, objectKey: String)
 
+    @Query("DELETE FROM synced_media WHERE bucketName = :bucketName AND objectKey IN (:objectKeys)")
+    suspend fun deleteSyncedByKeysBatch(bucketName: String, objectKeys: List<String>)
+
     @Query("SELECT * FROM synced_media WHERE bucketName = :bucketName AND status = 'SYNCED'")
     suspend fun getSyncedMediaForBucket(bucketName: String): List<SyncedMediaEntity>
 
@@ -50,6 +53,9 @@ interface MediaDao {
 
     @Query("DELETE FROM cloud_objects WHERE bucketName = :bucketName AND objectKey = :objectKey")
     suspend fun deleteCloudObject(bucketName: String, objectKey: String)
+
+    @Query("DELETE FROM cloud_objects WHERE bucketName = :bucketName AND objectKey IN (:objectKeys)")
+    suspend fun deleteCloudObjectsBatch(bucketName: String, objectKeys: List<String>)
 
     @Transaction
     suspend fun replaceAllCloudObjects(bucketName: String, items: List<CloudObjectEntity>) {

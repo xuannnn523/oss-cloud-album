@@ -741,9 +741,13 @@ class OssDirectClient(private val appContext: Context) {
                 oss.deleteObject(DeleteObjectRequest(config.bucketName, objectKey))
                 Result.success(Unit)
             } catch (se: ServiceException) {
-                Result.failure(Exception(translateServiceException(se)))
-            } catch (e: Exception) {
-                Result.failure(Exception("删除失败：${e.message}"))
+                if (se.statusCode == 404 || se.errorCode == "NoSuchKey") {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(Exception(translateServiceException(se)))
+                }
+            } catch (t: Throwable) {
+                Result.failure(Exception("删除失败：${t.message ?: t.javaClass.simpleName}"))
             }
         }
 
