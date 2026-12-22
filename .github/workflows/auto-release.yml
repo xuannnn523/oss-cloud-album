@@ -1,0 +1,167 @@
+name: Auto Build & Release APK
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - "*.md"
+      - ".gitignore"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "若当前版本 Release 已存在，是否强制重新打包并覆盖上传 APK"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Signed APK & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read app version and check if release exists
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild }}
+        run: |
+          VERSION_NAME=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)
+          VERSION_CODE=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -n 1)
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
+            echo "::error::无法从 app/build.gradle.kts 读取 versionName / versionCode"
+            exit 1
+          fi
+          TAG="v${VERSION_NAME}"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            if [ "$FORCE_REBUILD" = "true" ]; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "Release ${TAG} already exists, but force_rebuild=true -> rebuilding and overwriting asset."
+            else
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              echo "Release ${TAG} already exists. Skipping build."
+              {
+                echo "### ⏭️ 跳过自动发版"
+                echo "- 检测到当前版本号 \`${TAG}\`（versionCode \`${VERSION_CODE}\`）已在 GitHub Releases 发布。"
+                echo "- 如需发布新版本，请将 \`app/build.gradle.kts\` 中的 \`versionName\` 与 \`versionCode\` 递增后合并到 \`main\` 分支。"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "New version detected: ${TAG} (code ${VERSION_CODE}) -> will build and publish Release!"
+          fi
+
+      - name: Set up JDK 17
+        if: steps.version.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK 35 is available
+        if: steps.version.outputs.should_build == 'true'
+        run: |
+          SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -f "$SDK_MANAGER" ]; then
+            echo "::error::Android sdkmanager not found at $SDK_MANAGER"
+            exit 1
+          fi
+          yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDK_MANAGER" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        if: steps.version.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Restore release signing keystore from Secrets
+        if: steps.version.outputs.should_build == 'true'
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_KEYSTORE_BASE64" ] || [ -z "$SIGNING_STORE_PASSWORD" ] || [ -z "$SIGNING_KEY_ALIAS" ] || [ -z "$SIGNING_KEY_PASSWORD" ]; then
+            echo "::error::缺少签名 Secrets（SIGNING_KEYSTORE_BASE64 / SIGNING_STORE_PASSWORD / SIGNING_KEY_ALIAS / SIGNING_KEY_PASSWORD）"
+            exit 1
+          fi
+          mkdir -p keystore
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > keystore/oss_album_release.jks
+          cat > keystore/keystore.properties <<EOF
+          storeFile=oss_album_release.jks
+          storePassword=${SIGNING_STORE_PASSWORD}
+          keyAlias=${SIGNING_KEY_ALIAS}
+          keyPassword=${SIGNING_KEY_PASSWORD}
+          EOF
+
+      - name: Build signed release APK
+        if: steps.version.outputs.should_build == 'true'
+        run: gradle assembleRelease --no-daemon -Dorg.gradle.java.home="$JAVA_HOME"
+
+      - name: Verify signature and prepare APK asset
+        if: steps.version.outputs.should_build == 'true'
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          OUT_APK="OSS-Cloud-Album-v${VERSION_NAME}.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::未找到编译产物 $SRC_APK"
+            exit 1
+          fi
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify -v "$SRC_APK"
+          cp "$SRC_APK" "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Clean up temporary keystore files
+        if: always() && steps.version.outputs.should_build == 'true'
+        run: rm -rf keystore/oss_album_release.jks keystore/keystore.properties
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          RELEASE_EXISTS: ${{ steps.version.outputs.release_exists }}
+        run: |
+          APK_FILE="OSS-Cloud-Album-v${VERSION_NAME}.apk"
+          ASSET_SPEC="${APK_FILE}#OSS云相册-v${VERSION_NAME}.apk"
+          if [ "$RELEASE_EXISTS" = "true" ]; then
+            gh release upload "$TAG" "$ASSET_SPEC" --clobber
+          else
+            gh release create "$TAG" "$ASSET_SPEC" \
+              --target "$GITHUB_SHA" \
+              --title "${TAG} · OSS 云相册" \
+              --generate-notes
+          fi
+          {
+            echo "### 🎉 自动发版成功：\`${TAG}\`"
+            echo "- 版本号：\`v${VERSION_NAME}\`（versionCode \`${VERSION_CODE}\`）"
+            echo "- 安装包：\`${APK_FILE}\`（已通过 V2/V3 签名校验）"
+            echo "- 手机端打开 App 后将自动检测到此版本并弹出更新提示。"
+          } >> "$GITHUB_STEP_SUMMARY"

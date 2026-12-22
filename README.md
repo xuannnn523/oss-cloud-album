@@ -148,8 +148,15 @@ gradle assembleRelease
 
 App 内置了 **GitHub Releases + 私有阿里云 OSS 双通道热更新检测**，任选一种方式发布新版即可让手机自动收到更新弹窗：
 
-### 方式一：直接在 GitHub 发布新 Release（推荐开源分发）
-在本仓库新建一个版本号高于当前版本的 Release（例如 `v1.0.1`、`v1.1.0`，且编译 APK 时使用同一套 `keystore` 签名并对应调高 `versionName` / `versionCode`），将编译好的 `.apk` 作为附件上传发布。手机端打开 **OSS 云相册** 即会自动检测到 GitHub 新版本并弹出「立即更新」按钮（内置国内网络下载加速自动回退）。
+### 方式一：GitHub Actions 合并 `main` 全自动打包发版（推荐）
+仓库已配置 `.github/workflows/auto-release.yml` 云端自动发版流水线，签名证书已加密托管于仓库 **Actions Secrets**（`SIGNING_KEYSTORE_BASE64` / `SIGNING_STORE_PASSWORD` / `SIGNING_KEY_ALIAS` / `SIGNING_KEY_PASSWORD`）：
+
+1. 修改代码后，将 `app/build.gradle.kts` 中的 **`versionName`** 与 **`versionCode`** 递增（例如 `"1.0.0"` / `100` → `"1.0.1"` / `101`）；
+2. 推送或合并到 `main` 分支；
+3. GitHub Actions 自动在云端完成 JDK 17 + Android SDK 35 编译、使用同一正式签名证书签名并校验 V2/V3 签名、创建 **`v1.0.1` Release** 并上传 `.apk` 附件；
+4. 手机端打开 **OSS 云相册** 即会自动检测到 GitHub 新版本并弹出「立即更新」按钮（内置国内网络下载加速自动回退）。
+
+> 注：若本次提交未修改 `versionName`（或该版本 Release 已存在），流水线会自动跳过发版，也可在 GitHub Actions 页面手动触发 `workflow_dispatch` 并勾选 `force_rebuild` 强制重打包。
 
 ### 方式二：推送到个人私有阿里云 OSS（国内直连满速秒下）
 无需数据线连接手机，直接通过项目自带的零依赖脚本 `publish_update.py` 即可推送到你的私有 OSS：
