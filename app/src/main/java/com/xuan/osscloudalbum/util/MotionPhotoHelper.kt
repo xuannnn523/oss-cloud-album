@@ -69,7 +69,7 @@ object MotionPhotoHelper {
     }
 
     /**
-     * Computes the inclusive HTTP Range [start..end] for the embedded MP4 tail segment.
+     * Computes the inclusive HTTP Range `start..end` for the embedded MP4 tail segment.
      */
     fun calculateTailByteRange(totalSizeBytes: Long, tailVideoLength: Long): LongRange? {
         if (totalSizeBytes < MIN_MOTION_FILE_BYTES) return null
