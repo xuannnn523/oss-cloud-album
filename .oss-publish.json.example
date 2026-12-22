@@ -1,0 +1,6 @@
+{
+  "endpoint": "https://oss-cn-hangzhou.aliyuncs.com",
+  "bucketName": "你的Bucket名称",
+  "accessKeyId": "你的RAM子账号AccessKeyId",
+  "accessKeySecret": "你的RAM子账号AccessKeySecret"
+}
