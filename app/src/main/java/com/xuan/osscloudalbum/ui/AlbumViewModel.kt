@@ -14,6 +14,7 @@ import com.xuan.osscloudalbum.data.local.LocalAlbumFolder
 import com.xuan.osscloudalbum.data.local.LocalMediaItem
 import com.xuan.osscloudalbum.data.local.LocalMediaScanner
 import com.xuan.osscloudalbum.data.oss.OssDirectClient
+import com.xuan.osscloudalbum.data.oss.RemoteAppUpdateInfo
 import com.xuan.osscloudalbum.data.prefs.OssConfig
 import com.xuan.osscloudalbum.sync.AlbumSyncWorker
 import com.xuan.osscloudalbum.sync.SyncProgressState
@@ -1403,12 +1404,6 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkForAppUpdate(manualTrigger: Boolean) {
         val cfg = ossConfig.value
-        if (!cfg.isConfigured) {
-            if (manualTrigger) {
-                _events.tryEmit("请先保存阿里云 OSS 配置")
-            }
-            return
-        }
         if (!manualTrigger && autoCheckedSession) return
         if (_isCheckingUpdate.value) return
 
@@ -1417,25 +1412,58 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isCheckingUpdate.value = true
             try {
-                val res = ossClient.fetchRemoteAppUpdate(cfg)
-                res.fold(
-                    onSuccess = { remote ->
-                        if (remote != null && remote.versionCode > BuildConfig.VERSION_CODE) {
-                            _updateUiState.value = AppUpdateUiState(availableUpdate = remote)
-                        } else if (manualTrigger) {
-                            _events.tryEmit("已是最新版本 v${BuildConfig.VERSION_NAME}")
+                val ossRes = if (cfg.isConfigured) ossClient.fetchRemoteAppUpdate(cfg) else Result.success(null)
+                val ghRes = ossClient.fetchGitHubLatestReleaseUpdate()
+
+                val ossCandidate = ossRes.getOrNull()?.takeIf { isRemoteUpdateNewer(it) }
+                val ghCandidate = ghRes.getOrNull()?.takeIf { isRemoteUpdateNewer(it) }
+
+                // Prefer higher semantic version; if tied, prefer OSS for fastest domestic CDN speed
+                val chosenUpdate = when {
+                    ossCandidate != null && ghCandidate != null -> {
+                        if (OssDirectClient.compareSemanticVersions(
+                                ghCandidate.versionName,
+                                ossCandidate.versionName,
+                            ) > 0
+                        ) {
+                            ghCandidate
+                        } else {
+                            ossCandidate
                         }
-                    },
-                    onFailure = { err ->
-                        if (manualTrigger) {
-                            _events.tryEmit(err.message ?: "检查更新失败")
-                        }
-                    },
-                )
+                    }
+                    ossCandidate != null -> ossCandidate
+                    ghCandidate != null -> ghCandidate
+                    else -> null
+                }
+
+                if (chosenUpdate != null) {
+                    _updateUiState.value = AppUpdateUiState(availableUpdate = chosenUpdate)
+                } else if (manualTrigger) {
+                    val bothFailed = (!cfg.isConfigured || ossRes.isFailure) && ghRes.isFailure
+                    if (bothFailed) {
+                        val errMsg = ghRes.exceptionOrNull()?.message
+                            ?: ossRes.exceptionOrNull()?.message
+                            ?: "检查更新失败"
+                        _events.tryEmit(errMsg)
+                    } else {
+                        _events.tryEmit("已是最新版本 v${BuildConfig.VERSION_NAME}")
+                    }
+                }
             } finally {
                 _isCheckingUpdate.value = false
             }
         }
+    }
+
+    private fun isRemoteUpdateNewer(remote: RemoteAppUpdateInfo): Boolean {
+        val semverCmp = OssDirectClient.compareSemanticVersions(
+            remote.versionName,
+            BuildConfig.VERSION_NAME,
+        )
+        if (semverCmp > 0) return true
+        if (semverCmp < 0) return false
+        // Same versionName: only treat as newer if explicit OSS integer versionCode is strictly higher
+        return remote.directDownloadUrl == null && remote.versionCode > BuildConfig.VERSION_CODE
     }
 
     fun startAppUpdateDownload() {

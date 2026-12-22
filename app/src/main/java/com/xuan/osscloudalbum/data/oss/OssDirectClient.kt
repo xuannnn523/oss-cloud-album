@@ -35,7 +35,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.time.LocalDateTime
 import java.time.ZoneId
 import kotlin.coroutines.resume
@@ -44,7 +47,9 @@ import kotlin.coroutines.resumeWithException
 data class RemoteAppUpdateInfo(
     val versionCode: Int,
     val versionName: String,
-    val apkObjectKey: String,
+    val apkObjectKey: String = "",
+    val directDownloadUrl: String? = null,
+    val updateSourceLabel: String = "阿里云 OSS",
     val apkSizeBytes: Long,
     val releaseNotes: String,
     val publishedAt: String,
@@ -778,17 +783,100 @@ class OssDirectClient(private val appContext: Context) {
         }
 
     /**
-     * Downloads the new APK from OSS into `cacheDir/updates/` with progress callbacks.
+     * Checks latest Release on GitHub (`https://api.github.com/repos/xuannnn523/oss-cloud-album/releases/latest`).
+     * Whenever a newer tag (e.g. `v1.0.1`, `v1.1.0`, `v2.0.0`) with an `.apk` asset is published on GitHub,
+     * the phone automatically pops up the in-app update dialog.
+     */
+    suspend fun fetchGitHubLatestReleaseUpdate(): Result<RemoteAppUpdateInfo?> =
+        withContext(Dispatchers.IO) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(GITHUB_LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 12_000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "OSSCloudAlbum-Android")
+                }
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_NOT_FOUND) {
+                    return@withContext Result.success(null)
+                }
+                if (code !in 200..299) {
+                    return@withContext Result.failure(Exception("GitHub 版本检测返回 HTTP $code"))
+                }
+                val jsonText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val obj = JSONObject(jsonText)
+                if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) {
+                    return@withContext Result.success(null)
+                }
+
+                val rawTag = obj.optString("tag_name", "").trim()
+                val cleanVersion = rawTag.removePrefix("v").removePrefix("V").trim()
+                if (cleanVersion.isEmpty()) {
+                    return@withContext Result.success(null)
+                }
+
+                val assets = obj.optJSONArray("assets")
+                var apkUrl: String? = null
+                var apkSize = 0L
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val asset = assets.optJSONObject(i) ?: continue
+                        val name = asset.optString("name", "")
+                        val dlUrl = asset.optString("browser_download_url", "")
+                        if (name.endsWith(".apk", ignoreCase = true) && dlUrl.isNotBlank()) {
+                            apkUrl = dlUrl
+                            apkSize = asset.optLong("size", 0L)
+                            break
+                        }
+                    }
+                }
+                if (apkUrl.isNullOrBlank()) {
+                    return@withContext Result.success(null)
+                }
+
+                val rawPublished = obj.optString("published_at", "")
+                    .replace('T', ' ')
+                    .removeSuffix("Z")
+                    .take(16)
+                val bodyNotes = obj.optString("body", "").trim().ifBlank { "发现 GitHub 新版本发布" }
+
+                Result.success(
+                    RemoteAppUpdateInfo(
+                        versionCode = semverToSyntheticCode(cleanVersion),
+                        versionName = cleanVersion,
+                        apkObjectKey = "",
+                        directDownloadUrl = apkUrl,
+                        updateSourceLabel = "GitHub Release",
+                        apkSizeBytes = apkSize,
+                        releaseNotes = bodyNotes,
+                        publishedAt = rawPublished,
+                    )
+                )
+            } catch (e: Exception) {
+                Result.failure(Exception("GitHub 检查更新失败：${e.message}"))
+            } finally {
+                conn?.disconnect()
+            }
+        }
+
+    /**
+     * Downloads the new APK (either from GitHub Release URL with automatic domestic mirror fallback,
+     * or from private Aliyun OSS) into `cacheDir/updates/` with real-time progress callbacks.
      */
     suspend fun downloadAppUpdateApk(
         config: OssConfig,
         info: RemoteAppUpdateInfo,
         onProgress: (percent: Int) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
+        if (!info.directDownloadUrl.isNullOrBlank()) {
+            return@withContext downloadHttpUpdateApkWithFallback(info, onProgress)
+        }
         try {
             val updatesDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
             val finalFile = File(updatesDir, "oss-cloud-album-v${info.versionCode}.apk")
-            if (finalFile.exists() && info.apkSizeBytes > 0L && finalFile.length() == info.apkSizeBytes) {
+            if (finalFile.exists() && info.apkSizeBytes > 0L && finalFile.length() == info.apkSizeBytes && isValidApkArchive(finalFile)) {
                 onProgress(100)
                 return@withContext Result.success(finalFile)
             }
@@ -834,6 +922,124 @@ class OssDirectClient(private val appContext: Context) {
         }
     }
 
+    private fun downloadHttpUpdateApkWithFallback(
+        info: RemoteAppUpdateInfo,
+        onProgress: (percent: Int) -> Unit,
+    ): Result<File> {
+        val rawUrl = info.directDownloadUrl ?: return Result.failure(Exception("缺少安装包下载链接"))
+        val updatesDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
+        val safeVer = info.versionName.replace(Regex("""[^0-9A-Za-z._-]"""), "_")
+        val finalFile = File(updatesDir, "oss-cloud-album-gh-$safeVer.apk")
+        if (finalFile.exists() &&
+            info.apkSizeBytes > 0L &&
+            finalFile.length() == info.apkSizeBytes &&
+            isValidApkArchive(finalFile)
+        ) {
+            onProgress(100)
+            return Result.success(finalFile)
+        }
+
+        val candidateUrls = listOf(
+            rawUrl,
+            "https://ghfast.top/$rawUrl",
+            "https://gh-proxy.com/$rawUrl",
+        )
+
+        var lastErr: Exception? = null
+        for (candidateUrl in candidateUrls) {
+            val tmpFile = File(updatesDir, "oss-cloud-album-gh-$safeVer.apk.tmp")
+            tmpFile.delete()
+            var conn: HttpURLConnection? = null
+            try {
+                onProgress(0)
+                conn = openFollowingRedirects(candidateUrl)
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw Exception("HTTP $code")
+                }
+                val totalLen = conn.contentLengthLong.takeIf { it > 0L } ?: info.apkSizeBytes
+                var downloaded = 0L
+                var lastPct = -1
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            if (totalLen > 0L) {
+                                val pct = ((downloaded * 100L) / totalLen).toInt().coerceIn(0, 100)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    onProgress(pct)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!isValidApkArchive(tmpFile)) {
+                    throw Exception("下载文件校验未通过（非有效 APK 包）")
+                }
+                if (info.apkSizeBytes > 0L && tmpFile.length() != info.apkSizeBytes) {
+                    throw Exception("下载文件大小不完整")
+                }
+                finalFile.delete()
+                if (!tmpFile.renameTo(finalFile)) {
+                    tmpFile.copyTo(finalFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                onProgress(100)
+                return Result.success(finalFile)
+            } catch (e: Exception) {
+                lastErr = e
+                tmpFile.delete()
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return Result.failure(Exception("从 GitHub 下载更新包失败：${lastErr?.message ?: "网络超时"}"))
+    }
+
+    private fun openFollowingRedirects(startUrl: String): HttpURLConnection {
+        var currentUrl = startUrl
+        repeat(6) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+                connectTimeout = 12_000
+                readTimeout = 25_000
+                setRequestProperty("User-Agent", "OSSCloudAlbum-Android")
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw Exception("重定向缺少目标地址")
+                currentUrl = URL(URL(currentUrl), loc).toString()
+            } else {
+                return conn
+            }
+        }
+        throw Exception("重定向次数过多")
+    }
+
+    private fun isValidApkArchive(file: File): Boolean {
+        if (!file.exists() || file.length() < 64 * 1024L) return false
+        return try {
+            val magic = ByteArray(4)
+            FileInputStream(file).use { fis ->
+                if (fis.read(magic) != 4) return false
+            }
+            magic[0] == 0x50.toByte() &&
+                magic[1] == 0x4B.toByte() &&
+                magic[2] == 0x03.toByte() &&
+                magic[3] == 0x04.toByte()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun translateServiceException(se: ServiceException): String {
         return when (se.errorCode) {
             "InvalidAccessKeyId" -> "AccessKey ID 不存在或已禁用，请检查 RAM 子账号密钥"
@@ -847,8 +1053,39 @@ class OssDirectClient(private val appContext: Context) {
     companion object {
         const val UPDATE_MANIFEST_KEY = "_app_update/version.json"
         const val UPDATE_DEFAULT_APK_KEY = "_app_update/oss-cloud-album-latest.apk"
+        const val GITHUB_LATEST_RELEASE_API =
+            "https://api.github.com/repos/xuannnn523/oss-cloud-album/releases/latest"
         const val FOLDER_KEEP_FILE = ".oss_folder_keep"
         const val FAVORITES_FOLDER = "收藏/"
+
+        fun compareSemanticVersions(v1: String, v2: String): Int {
+            val p1 = parseVersionParts(v1)
+            val p2 = parseVersionParts(v2)
+            val maxLen = maxOf(p1.size, p2.size)
+            for (i in 0 until maxLen) {
+                val a = p1.getOrElse(i) { 0 }
+                val b = p2.getOrElse(i) { 0 }
+                if (a != b) return a.compareTo(b)
+            }
+            return 0
+        }
+
+        private fun parseVersionParts(raw: String): List<Int> {
+            val cleaned = raw.trim()
+                .removePrefix("v")
+                .removePrefix("V")
+                .substringBefore('-')
+                .substringBefore('+')
+            return cleaned.split('.').map { it.trim().toIntOrNull() ?: 0 }
+        }
+
+        fun semverToSyntheticCode(versionName: String): Int {
+            val parts = parseVersionParts(versionName)
+            val major = parts.getOrElse(0) { 1 }
+            val minor = parts.getOrElse(1) { 0 }
+            val patch = parts.getOrElse(2) { 0 }
+            return major * 100 + minor * 10 + patch
+        }
 
         val IMAGE_EXTENSIONS = setOf(
             "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "dng", "avif"

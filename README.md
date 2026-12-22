@@ -35,7 +35,7 @@
 
 ### 4. 多存储桶（Multi-Bucket）秒切 & 私有 OSS 应用内热更新
 - **多 Bucket 独立空间**：同一套加密保存的 AccessKey 下可添加或**一键自动扫描导入**账号下全部 Bucket，顶栏胶囊下拉一键秒切，本地数据库按 `(bucketName, objectKey)` 严格隔离。
-- **Serverless 应用内自动更新**：启动时静默检测私有 Bucket 下的 `_app_update/version.json`，发现新版自动弹窗展示更新说明；点「立即更新」显示下载进度并自动调起系统覆盖安装，点「暂不更新」保持原版本不变。
+- **GitHub Release + 私有 OSS 双通道自动更新**：启动时同时自动检测 **GitHub Releases (`xuannnn523/oss-cloud-album`)** 与私有 Bucket 下的 `_app_update/version.json`，发现新版自动弹窗展示更新说明；点「立即更新」显示下载进度（内置国内镜像加速回退）并自动调起系统覆盖安装，点「暂不更新」保持原版本不变。
 
 ### 5. macOS 毛玻璃美学 & 全安卓自适应架构
 - **macOS Glassmorphism 设计**：极光弥散渐变底色、高光 `1px` 描边半透明毛玻璃卡片、悬浮底部 Dock 与 QuickLook 预览胶囊，支持深色 / 浅色模式自动切换。
@@ -144,9 +144,15 @@ gradle assembleRelease
 
 ---
 
-## 🚀 推送手机端应用内弹窗更新（OTA）
+## 🚀 推送手机端应用内弹窗更新（双通道 OTA）
 
-当你在电脑端编译了新版本 APK 后，无需数据线连接手机，直接通过项目自带的零依赖脚本 `publish_update.py` 即可推送到你的私有 OSS：
+App 内置了 **GitHub Releases + 私有阿里云 OSS 双通道热更新检测**，任选一种方式发布新版即可让手机自动收到更新弹窗：
+
+### 方式一：直接在 GitHub 发布新 Release（推荐开源分发）
+在本仓库新建一个版本号高于当前版本的 Release（例如 `v1.0.1`、`v1.1.0`，且编译 APK 时使用同一套 `keystore` 签名并对应调高 `versionName` / `versionCode`），将编译好的 `.apk` 作为附件上传发布。手机端打开 **OSS 云相册** 即会自动检测到 GitHub 新版本并弹出「立即更新」按钮（内置国内网络下载加速自动回退）。
+
+### 方式二：推送到个人私有阿里云 OSS（国内直连满速秒下）
+无需数据线连接手机，直接通过项目自带的零依赖脚本 `publish_update.py` 即可推送到你的私有 OSS：
 
 1. 首次使用将 `.oss-publish.json.example` 复制为 `.oss-publish.json`（已被 `.gitignore` 忽略）并填入你的 OSS 信息。
 2. 执行发布：

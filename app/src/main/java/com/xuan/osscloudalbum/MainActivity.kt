@@ -96,9 +96,7 @@ private fun OssAlbumMainApp(
     }
 
     LaunchedEffect(ossConfig.isConfigured) {
-        if (ossConfig.isConfigured) {
-            viewModel.checkForAppUpdate(manualTrigger = false)
-        }
+        viewModel.checkForAppUpdate(manualTrigger = false)
     }
 
     MacAmbientBackground {

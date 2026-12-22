@@ -114,13 +114,15 @@ fun AppUpdateDialog(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                 )
-                if (info.publishedAt.isNotBlank()) {
-                    Text(
-                        text = "发布时间：${info.publishedAt}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                val timeAndSource = buildList {
+                    if (info.publishedAt.isNotBlank()) add("发布时间：${info.publishedAt}")
+                    add("更新源：${info.updateSourceLabel}")
+                }.joinToString(" · ")
+                Text(
+                    text = timeAndSource,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
                     text = "更新说明：\n${info.releaseNotes}",
@@ -130,7 +132,7 @@ fun AppUpdateDialog(
                 if (state.isDownloading) {
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        text = "正在从你的 OSS 下载更新包：${state.downloadPercent}%",
+                        text = "正在从 ${info.updateSourceLabel} 下载更新包：${state.downloadPercent}%",
                         style = MaterialTheme.typography.labelMedium,
                     )
                     Spacer(modifier = Modifier.height(6.dp))
