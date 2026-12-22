@@ -79,4 +79,21 @@ class TrafficMeterTest {
         assertTrue(externalHost("album.oss-cn-hangzhou.aliyuncs.com"))
         assertTrue(externalHost("album.oss-accelerate.aliyuncs.com"))
     }
+
+    @Test fun aggregateUsageSumsAllBucketsAndRollsOverStaleDates() {
+        val today = java.time.LocalDate.of(2026, 12, 22)
+        val yesterday = today.minusDays(1)
+        val lastMonth = today.minusMonths(1)
+        val usages = mapOf(
+            "album" to Usage(today, today = Traffic(peak = GB), month = Traffic(peak = 2 * GB)),
+            "backup" to Usage(yesterday, today = Traffic(offPeak = GB), month = Traffic(offPeak = 3 * GB)),
+            "old" to Usage(lastMonth, today = Traffic(peak = 5 * GB), month = Traffic(peak = 5 * GB)),
+        )
+        val total = aggregateUsage(usages, today)
+        assertEquals(today, total.day)
+        assertEquals(Traffic(peak = GB), total.today)
+        assertEquals(Traffic(peak = 2 * GB, offPeak = 3 * GB), total.month)
+        assertEquals(0.50, total.today.cost, 0.0)
+        assertEquals(1.75, total.month.cost, 0.0)
+    }
 }

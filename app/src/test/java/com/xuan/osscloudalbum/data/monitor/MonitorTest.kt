@@ -37,22 +37,21 @@ class MonitorTest {
         assertEquals(Traffic(), restored.asOf(day.plusMonths(1)).month)
     }
 
-    @Test fun metricPaginationDeduplicationAndLateCorrections() {
+    @Test fun accountMetricPaginationDeduplicationAndLateCorrections() {
         var calls = 0
         val api = CloudUsage { service, action, params ->
             assertEquals(Service.CMS, service)
             assertEquals("DescribeMetricList", action)
-            assertEquals("InternetSend", params["MetricName"])
+            assertEquals("UserInternetSend", params["MetricName"])
             assertEquals("acs_oss_dashboard", params["Namespace"])
-            assertEquals("album", JSONObject(params.getValue("Dimensions")).getString("BucketName"))
+            assertFalse("Dimensions" in params)
             when (calls++) {
                 0 -> JSONObject().put("Datapoints", """[{"timestamp":${midnight - 60000},"Value":$GB},
                     {"timestamp":$midnight,"Sum":$GB,"Average":9}]""").put("NextToken", "next")
                 1 -> {
                     assertEquals("next", params["NextToken"])
                     JSONObject("""{"Datapoints":[{"timestamp":$midnight,"Value":$GB},
-                        {"timestamp":$peak,"Average":$GB},
-                        {"timestamp":$peak,"BucketName":"other","Sum":42}]}""")
+                        {"timestamp":$peak,"Average":$GB}]}""")
                 }
                 else -> {
                     assertEquals((peak - 3_600_001).toString(), params["StartTime"])
@@ -60,14 +59,65 @@ class MonitorTest {
                 }
             }
         }
-        val history = api.metrics("album", peak, null)
+        val history = api.metrics(peak, null)
         assertEquals(0.75, history.usage.today.cost, 0.0)
         assertEquals(1.25, history.usage.month.cost, 0.0)
-        val corrected = api.metrics("album", peak + 300_000, history).usage
+        val corrected = api.metrics(peak + 300_000, history).usage
         // Previous day 23:59 is peak. The late correction removes only today's 08:00 sample.
         assertEquals(Traffic(peak = GB, offPeak = GB), corrected.month)
         assertEquals(0.25, corrected.today.cost, 0.0)
         assertEquals(0.75, corrected.month.cost, 0.0)
+    }
+
+    @Test fun emptyUserMetricFallsBackToAggregatedInternetSendAcrossBuckets() {
+        val seenMetrics = mutableListOf<String>()
+        val api = CloudUsage { service, action, params ->
+            assertEquals(Service.CMS, service)
+            assertEquals("DescribeMetricList", action)
+            assertFalse("Dimensions" in params)
+            val metric = params.getValue("MetricName")
+            seenMetrics += metric
+            when {
+                metric == "UserInternetSend" -> JSONObject("""{"Datapoints":"[]"}""")
+                "NextToken" !in params -> JSONObject().put(
+                    "Datapoints",
+                    """[{"timestamp":$midnight,"BucketName":"album","Sum":$GB},
+                        {"timestamp":$midnight,"BucketName":"backup","Sum":$GB}]""",
+                ).put("NextToken", "p2")
+                else -> JSONObject(
+                    """{"Datapoints":[
+                        {"timestamp":$midnight,"BucketName":"backup","Sum":$GB},
+                        {"timestamp":$peak,"BucketName":"album","Value":$GB},
+                        {"timestamp":$peak,"BucketName":"archive","Sum":$GB}]}""",
+                )
+            }
+        }
+        val history = api.metrics(peak, null)
+        assertEquals(listOf("UserInternetSend", "InternetSend", "InternetSend"), seenMetrics)
+        assertEquals(Traffic(peak = 2 * GB, offPeak = 2 * GB), history.usage.today)
+        assertEquals(1.5, history.usage.today.cost, 0.0)
+    }
+
+    @Test fun cashCouponsFiltersAvailablePositiveBalancesAndSumsTotal() {
+        val api = CloudUsage { service, action, params ->
+            assertEquals(Service.BSS, service)
+            assertEquals("QueryCashCoupons", action)
+            assertEquals("true", params["EffectiveOrNot"])
+            JSONObject(
+                """{"Data":{"CashCoupon":[
+                    {"CashCouponNo":"C1","Status":"Available","Balance":"50.00","NominalValue":"100.00","ExpiryTime":"2027-01-01T00:00:00Z","ApplicableProducts":"OSS"},
+                    {"CashCouponNo":"C2","Status":"Available","Balance":"12.50","NominalValue":"20.00","ExpiryTime":"2027-06-30T23:59:59Z","ApplicableProducts":"全产品"},
+                    {"CashCouponNo":"C3","Status":"Available","Balance":"0.00"},
+                    {"CashCouponNo":"C4","Status":"Expired","Balance":"99.00"},
+                    {"CashCouponNo":"C5","Status":"Used","Balance":"30.00"}
+                ]}}""",
+            )
+        }
+        val coupons = api.cashCoupons()
+        assertEquals("62.50", coupons.totalBalance.toPlainString())
+        assertEquals(2, coupons.count)
+        assertEquals(listOf("C1", "C2"), coupons.items.map { it.id })
+        assertEquals("2027-01-01", coupons.items.first().expiryTime)
     }
 
     @Test fun billUsesDailyDateAndSeparatesPackageUnitsCouponsAndPayable() {
@@ -118,21 +168,22 @@ class MonitorTest {
 
     @Test fun repeatedCursorAndMalformedSamplesRejectPartialTotals() {
         val stuck = CloudUsage { _, _, _ -> JSONObject("""{"Datapoints":"[]","NextToken":"repeat"}""") }
-        assertThrows(IllegalStateException::class.java) { stuck.metrics("album", peak, null) }
+        assertThrows(IllegalStateException::class.java) { stuck.metrics(peak, null) }
         val malformed = CloudUsage { _, _, _ ->
             JSONObject("""{"Datapoints":[{"timestamp":$midnight,"Sum":10},{"timestamp":$peak}]}""")
         }
-        assertThrows(NoSuchElementException::class.java) { malformed.metrics("album", peak, null) }
+        assertThrows(NoSuchElementException::class.java) { malformed.metrics(peak, null) }
     }
 
-    @Test fun cacheSeparatesBucketsButSharesAccountBillsUntilMidnight() {
+    @Test fun cacheSharesAccountQueriesAcrossBucketsUntilMidnight() {
         val repository = MonitorRepository()
-        val config = com.xuan.osscloudalbum.data.prefs.OssConfig()
+        val config = com.xuan.osscloudalbum.data.prefs.OssConfig(bucketName = "one")
         val settings = com.xuan.osscloudalbum.data.prefs.MonitorSettings("", "", 0.0, 0.0)
         val account = repository.queries(config, settings, day)
-        assertSame(account.metrics("one"), account.metrics("one"))
-        assertNotSame(account.metrics("one"), account.metrics("two"))
-        assertSame(account.daily, repository.queries(config.copy(bucketName = "two"), settings, day).daily)
+        val otherBucket = repository.queries(config.copy(bucketName = "two"), settings, day)
+        assertSame(account.metrics, otherBucket.metrics)
+        assertSame(account.daily, otherBucket.daily)
+        assertSame(account.coupons, otherBucket.coupons)
         assertNotSame(account.daily, repository.queries(config, settings, day.plusDays(1)).daily)
     }
 
@@ -153,18 +204,34 @@ class MonitorTest {
         assertEquals(GB, Usage(day).add(midnight, GB, false).today.download)
     }
 
-    @Test fun failedAndParallelQueriesRespectMinimumCacheTime() = runBlocking {
+    @Test fun failedQueryIsNotLockedForFullTtlAndManualForceBypassesCooldown() = runBlocking {
         for (ttl in listOf(5, 30)) {
             val query = CachedQuery<Int>(ttl)
             var calls = 0
             List(10) { launch { query.refresh(midnight) { ++calls } } }.joinAll()
             query.refresh(midnight + ttl * 60_000 - 1) { ++calls }
             assertEquals(1, calls)
-            query.refresh(midnight + ttl * 60_000) { ++calls; error("parse failed") }
-            query.refresh(midnight + ttl * 60_000 + 1) { ++calls }
+            // After TTL expires, simulate a failure
+            val failAt = midnight + ttl * 60_000
+            query.refresh(failAt) { ++calls; error("parse failed") }
             assertEquals(2, calls)
             assertNotNull(query.reading.value.error)
             assertNull(query.reading.value.value)
+            // Non-forced call 1ms later respects short failure cooldown
+            query.refresh(failAt + 1) { ++calls }
+            assertEquals(2, calls)
+            // Manual force refresh 1ms later immediately bypasses failure cooldown and recovers
+            query.refresh(failAt + 1, force = true) { ++calls }
+            assertEquals(3, calls)
+            assertNull(query.reading.value.error)
+            assertEquals(3, query.reading.value.value)
+            // Non-forced retry after short cooldown also recovers without waiting full 30-min TTL
+            val failAgainAt = failAt + ttl * 60_000 + 1
+            query.refresh(failAgainAt) { ++calls; error("denied") }
+            assertEquals(4, calls)
+            query.refresh(failAgainAt + 15_000L) { ++calls }
+            assertEquals(5, calls)
+            assertEquals(5, query.reading.value.value)
         }
     }
 }

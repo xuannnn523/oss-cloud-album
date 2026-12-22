@@ -15,6 +15,19 @@ internal data class Bill(
 
 internal data class Payments(val today: BigDecimal?, val month: BigDecimal, val currency: String)
 internal data class Balance(val amount: BigDecimal, val currency: String)
+internal data class CashCouponItem(
+    val id: String,
+    val balance: BigDecimal,
+    val nominalValue: BigDecimal?,
+    val expiryTime: String,
+    val applicableProducts: String,
+)
+internal data class CashCoupons(
+    val totalBalance: BigDecimal,
+    val count: Int,
+    val items: List<CashCouponItem>,
+    val currency: String = "CNY",
+)
 internal data class MetricHistory(val through: Long, val points: Map<Long, Long>) {
     val usage: Usage = totals()
 
@@ -34,6 +47,11 @@ internal data class MetricHistory(val through: Long, val points: Map<Long, Long>
 
 private fun JSONObject.token() = optString("NextToken").takeUnless { it.isBlank() || it == "null" }
 private fun JSONObject.decimal(key: String) = get(key).toString().replace(",", "").toBigDecimal()
+private fun JSONObject.optDecimal(key: String): BigDecimal? {
+    if (isNull(key)) return null
+    val raw = opt(key)?.toString()?.replace(",", "")?.trim() ?: return null
+    return raw.toBigDecimalOrNull()
+}
 private fun JSONObject.items() = when (val items = get("Items")) {
     is JSONArray -> items
     is JSONObject -> items.getJSONArray("Item")
@@ -55,37 +73,75 @@ internal class CloudUsage(private val rpc: Rpc) {
         }
     }
 
-    fun metrics(bucket: String, now: Long, previous: MetricHistory?): MetricHistory {
-        if (bucket.isBlank()) throw MonitorFailure("请先选择 Bucket")
+    private fun parseDatapoints(result: JSONObject): JSONArray = when (val raw = result.opt("Datapoints")) {
+        is JSONArray -> raw
+        is String -> if (raw.isBlank()) JSONArray() else JSONArray(raw)
+        null, JSONObject.NULL -> JSONArray()
+        else -> JSONArray(raw.toString())
+    }
+
+    private fun fetchMetricPoints(
+        metricName: String,
+        start: Long,
+        now: Long,
+        sumAcrossBuckets: Boolean,
+    ): Map<Long, Long> {
+        val params = mapOf(
+            "Namespace" to "acs_oss_dashboard",
+            "MetricName" to metricName,
+            "Period" to "60",
+            "Length" to "1440",
+            "StartTime" to (start - 1).toString(),
+            "EndTime" to now.toString(),
+        )
+        if (!sumAcrossBuckets) {
+            val fetched = mutableMapOf<Long, Long>()
+            pages(params) { query ->
+                val result = rpc.call(Service.CMS, "DescribeMetricList", query)
+                for (point in parseDatapoints(result).rows()) {
+                    val time = point.getLong("timestamp")
+                    if (time !in start..now) continue
+                    val field = listOf("Sum", "Value", "Average", "Maximum").first { !point.isNull(it) }
+                    val bytes = point.getLong(field)
+                    check(bytes >= 0)
+                    fetched[time] = bytes
+                }
+                result
+            }
+            return fetched
+        }
+        val byBucketAndTime = mutableMapOf<Pair<String, Long>, Long>()
+        pages(params) { query ->
+            val result = rpc.call(Service.CMS, "DescribeMetricList", query)
+            for (point in parseDatapoints(result).rows()) {
+                val time = point.getLong("timestamp")
+                if (time !in start..now) continue
+                val field = listOf("Sum", "Value", "Average", "Maximum").first { !point.isNull(it) }
+                val bytes = point.getLong(field)
+                check(bytes >= 0)
+                val bucketKey = point.optString("BucketName")
+                byBucketAndTime[bucketKey to time] = bytes
+            }
+            result
+        }
+        val aggregated = mutableMapOf<Long, Long>()
+        for ((bucketAndTime, bytes) in byBucketAndTime) {
+            val time = bucketAndTime.second
+            aggregated[time] = (aggregated[time] ?: 0L) + bytes
+        }
+        return aggregated
+    }
+
+    fun metrics(now: Long, previous: MetricHistory?): MetricHistory {
         val first = now.beijingTime().toLocalDate().withDayOfMonth(1)
             .atStartOfDay(beijing).toInstant().toEpochMilli()
         // CMS uses (StartTime, EndTime]. Re-read the last hour for delayed samples.
         val prior = previous?.takeIf { it.through in first..now }
         val start = maxOf(first, (prior?.through ?: first) - 3_600_000)
         val points = prior?.points?.toMutableMap() ?: mutableMapOf()
-        val params = mapOf(
-            "Namespace" to "acs_oss_dashboard", "MetricName" to "InternetSend",
-            "Dimensions" to JSONObject().put("BucketName", bucket).toString(),
-            "Period" to "60", "Length" to "1440",
-            "StartTime" to (start - 1).toString(), "EndTime" to now.toString(),
-        )
-        pages(params) { query ->
-            val result = rpc.call(Service.CMS, "DescribeMetricList", query)
-            val data = when (val raw = result.get("Datapoints")) {
-                is JSONArray -> raw
-                else -> JSONArray(raw.toString())
-            }
-            for (point in data.rows()) {
-                if (point.optString("BucketName", bucket) != bucket) continue
-                val time = point.getLong("timestamp")
-                if (time !in start..now) continue
-                val field = listOf("Sum", "Value", "Average", "Maximum").first { !point.isNull(it) }
-                val bytes = point.getLong(field)
-                check(bytes >= 0)
-                points[time] = bytes
-            }
-            result
-        }
+        val fetched = fetchMetricPoints("UserInternetSend", start, now, sumAcrossBuckets = false)
+            .ifEmpty { fetchMetricPoints("InternetSend", start, now, sumAcrossBuckets = true) }
+        points.putAll(fetched)
         return MetricHistory(now, points)
     }
 
@@ -157,5 +213,28 @@ internal class CloudUsage(private val rpc: Rpc) {
     fun balance(): Balance {
         val data = rpc.call(Service.BSS, "QueryAccountBalance", emptyMap()).getJSONObject("Data")
         return Balance(data.decimal("AvailableAmount"), data.getString("Currency"))
+    }
+
+    fun cashCoupons(): CashCoupons {
+        val body = rpc.call(Service.BSS, "QueryCashCoupons", mapOf("EffectiveOrNot" to "true"))
+        val list = body.optJSONObject("Data")?.optJSONArray("CashCoupon")
+        val items = mutableListOf<CashCouponItem>()
+        var total = BigDecimal.ZERO
+        if (list != null) {
+            for (row in list.rows()) {
+                if (!row.optString("Status").equals("Available", ignoreCase = true)) continue
+                val balance = row.optDecimal("Balance") ?: continue
+                if (balance.signum() <= 0) continue
+                total += balance
+                items += CashCouponItem(
+                    id = row.optString("CashCouponNo").ifBlank { row.optString("CashCouponId") },
+                    balance = balance,
+                    nominalValue = row.optDecimal("NominalValue"),
+                    expiryTime = row.optString("ExpiryTime").take(10),
+                    applicableProducts = row.optString("ApplicableProducts"),
+                )
+            }
+        }
+        return CashCoupons(totalBalance = total, count = items.size, items = items)
     }
 }

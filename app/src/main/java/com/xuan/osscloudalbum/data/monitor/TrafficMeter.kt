@@ -55,12 +55,14 @@ internal class TrafficMeter(context: Context, private val settings: OssSettingsS
         if (bytes <= 0 || bucket.isBlank()) return
         val now = System.currentTimeMillis()
         val date = now.beijingTime().toLocalDate()
+        val previousTotal = aggregateUsage(usage.value, date).month.download
         val previous = usage.value[bucket]?.asOf(date) ?: Usage(date)
         val next = previous.add(now, bytes, upload)
-        usage.value = usage.value + (bucket to next)
+        val updated = usage.value + (bucket to next)
+        usage.value = updated
         val limit = settings.monitor.value.limitGb * GB
-        if (previous.month.download < limit && next.month.download >= limit) {
-            alerts.tryEmit("$bucket 本月公网下载已达到设定阈值")
+        if (limit > 0 && previousTotal < limit && aggregateUsage(updated, date).month.download >= limit) {
+            alerts.tryEmit("本月全账号公网下载已达到设定阈值")
         }
         // Coalesce high-frequency socket reads without doing disk I/O on the transport thread.
         if (dirty.add(bucket)) scope.launch {

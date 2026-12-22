@@ -20,14 +20,19 @@ internal data class Reading<T>(
 
 internal class CachedQuery<T>(minutes: Int) {
     private val ttl = minutes * 60_000L
+    private val failureCooldownMs = 15_000L
     private val mutex = Mutex()
     private val state = MutableStateFlow(Reading<T>())
     val reading = state.asStateFlow()
 
-    suspend fun refresh(now: Long, fetch: (T?) -> T) = withContext(Dispatchers.IO) {
+    suspend fun refresh(now: Long, force: Boolean = false, fetch: (T?) -> T) = withContext(Dispatchers.IO) {
         mutex.withLock {
             val old = state.value
-            if (old.timestamp != 0L && now - old.timestamp in 0 until ttl) return@withLock
+            val isFreshSuccess = old.value != null && old.error == null &&
+                old.timestamp != 0L && now - old.timestamp in 0 until ttl
+            val isRecentFailure = !force && old.error != null &&
+                old.timestamp != 0L && now - old.timestamp in 0 until failureCooldownMs
+            if (isFreshSuccess || isRecentFailure) return@withLock
             state.value = old.copy(loading = true)
             try {
                 state.value = Reading(value = fetch(old.value), timestamp = now)
@@ -43,12 +48,12 @@ internal class CachedQuery<T>(minutes: Int) {
 }
 
 internal class AccountQueries(val api: CloudUsage) {
+    val metrics = CachedQuery<MetricHistory>(5)
     val daily = CachedQuery<Bill>(30)
     val monthly = CachedQuery<Bill>(30)
     val payments = CachedQuery<Payments>(30)
     val balance = CachedQuery<Balance>(30)
-    private val buckets = mutableMapOf<String, CachedQuery<MetricHistory>>()
-    fun metrics(bucket: String) = buckets.getOrPut(bucket) { CachedQuery(5) }
+    val coupons = CachedQuery<CashCoupons>(30)
 }
 
 // Keep financial data in memory only. Never reuse it across accounts or Beijing dates.

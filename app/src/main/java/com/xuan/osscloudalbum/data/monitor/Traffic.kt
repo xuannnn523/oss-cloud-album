@@ -63,3 +63,14 @@ internal data class Usage(val day: LocalDate, val today: Traffic = Traffic(), va
         }
     }
 }
+
+internal fun aggregateUsage(usages: Map<String, Usage>, date: LocalDate): Usage {
+    var today = Traffic()
+    var month = Traffic()
+    for (usage in usages.values) {
+        val current = usage.asOf(date)
+        today += current.today
+        month += current.month
+    }
+    return Usage(date, today, month)
+}
