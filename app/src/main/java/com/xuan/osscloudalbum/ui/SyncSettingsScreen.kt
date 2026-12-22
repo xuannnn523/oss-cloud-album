@@ -451,6 +451,10 @@ fun SyncSettingsScreen(
                 }
             }
 
+            item {
+                TrafficCard(viewModel, config, Modifier.widthIn(max = adaptive.maxContentWidth).fillMaxWidth())
+            }
+
             // Group 2: Auto-Sync Rules (Clean macOS System Settings Group)
             item {
                 Column(

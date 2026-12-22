@@ -1356,7 +1356,13 @@ private fun VideoPlayerSurface(
 ) {
     val context = LocalContext.current
     val exoPlayer = remember(uri) {
-        ExoPlayer.Builder(context).build().apply {
+        val client = (context.applicationContext as com.xuan.osscloudalbum.OssCloudAlbumApp)
+            .container.traffic.mediaClient
+        val http = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(client)
+        val sources = androidx.media3.datasource.DefaultDataSource.Factory(context, http)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(sources))
+            .build().apply {
             setMediaItem(MediaItem.fromUri(uri))
             repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             prepare()

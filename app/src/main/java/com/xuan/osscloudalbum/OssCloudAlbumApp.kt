@@ -8,6 +8,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.xuan.osscloudalbum.data.db.AppDatabase
 import com.xuan.osscloudalbum.data.local.LocalMediaScanner
+import com.xuan.osscloudalbum.data.monitor.TrafficMeter
 import com.xuan.osscloudalbum.data.oss.OssDirectClient
 import com.xuan.osscloudalbum.data.prefs.OssSettingsStore
 import com.xuan.osscloudalbum.sync.AlbumSyncWorker
@@ -17,7 +18,8 @@ class AppContainer(context: Application) {
     val settingsStore = OssSettingsStore(context)
     val database = AppDatabase.getInstance(context)
     val mediaDao = database.mediaDao()
-    val ossClient = OssDirectClient(context)
+    internal val traffic = TrafficMeter(context, settingsStore)
+    val ossClient = OssDirectClient(context, traffic)
     val localScanner = LocalMediaScanner(context)
     val syncEngine = OssSyncEngine(
         appContext = context,
@@ -42,6 +44,7 @@ class OssCloudAlbumApp : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
+            .okHttpClient(container.traffic.mediaClient)
             .components {
                 add(VideoFrameDecoder.Factory())
             }

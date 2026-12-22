@@ -8,8 +8,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
+import android.media.MediaDataSource
+import com.xuan.osscloudalbum.OssCloudAlbumApp
+import okhttp3.Request
+import java.io.IOException
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -97,7 +99,7 @@ object MediaInspector {
         var exif: ExifInterface? = null
         val canTryPartialRange = ext in setOf("JPG", "JPEG", "WEBP", "PNG") && !presignedOriginalUrl.isNullOrBlank()
         if (canTryPartialRange) {
-            val headerBytes = fetchRangeBytes(presignedOriginalUrl!!, 512 * 1024)
+            val headerBytes = runCatching { fetchRangeBytes(context, presignedOriginalUrl!!, 0, 512 * 1024) }.getOrNull()
             if (headerBytes != null && headerBytes.size > 128) {
                 try {
                     val candidate = ExifInterface(ByteArrayInputStream(headerBytes))
@@ -248,7 +250,29 @@ object MediaInspector {
 
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(presignedOriginalUrl, emptyMap())
+            // The platform URL retriever hides network reads. Serve its seeks from measured ranges.
+            retriever.setDataSource(object : MediaDataSource() {
+                private var start = -1L
+                private var chunk = byteArrayOf()
+
+                override fun getSize() = primarySizeBytes.takeIf { it > 0 } ?: -1L
+                override fun close() = Unit
+
+                @Synchronized
+                override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                    if (size == 0) return 0
+                    if (primarySizeBytes > 0 && position >= primarySizeBytes) return -1
+                    if (position !in start until start + chunk.size) {
+                        chunk = fetchRangeBytes(context, presignedOriginalUrl, position, 128 * 1024)
+                        start = position
+                    }
+                    val from = (position - start).toInt()
+                    val length = minOf(size, chunk.size - from)
+                    if (length <= 0) return -1
+                    chunk.copyInto(buffer, offset, from, from + length)
+                    return length
+                }
+            })
             val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
@@ -290,34 +314,23 @@ object MediaInspector {
         }
     }
 
-    private fun fetchRangeBytes(urlStr: String, maxBytes: Int): ByteArray? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 12_000
-                setRequestProperty("Range", "bytes=0-${maxBytes - 1}")
+    private fun fetchRangeBytes(context: Context, url: String, start: Long, size: Int): ByteArray {
+        val client = (context.applicationContext as OssCloudAlbumApp).container.traffic.mediaClient
+        val request = Request.Builder().url(url).header("Range", "bytes=$start-${start + size - 1}").build()
+        return client.newCall(request).execute().use { response ->
+            if (response.code == 416) return@use byteArrayOf()
+            if (response.code != 206 && !(response.code == 200 && start == 0L)) {
+                throw IOException("Range request failed")
             }
-            val code = conn.responseCode
-            if (code == HttpURLConnection.HTTP_PARTIAL || code == HttpURLConnection.HTTP_OK) {
-                conn.inputStream.use { input ->
-                    val buffer = ByteArray(maxBytes)
-                    var offset = 0
-                    while (offset < maxBytes) {
-                        val read = input.read(buffer, offset, maxBytes - offset)
-                        if (read <= 0) break
-                        offset += read
-                    }
-                    buffer.copyOf(offset)
-                }
-            } else {
-                null
+            val input = response.body?.byteStream() ?: throw IOException("Missing response")
+            val buffer = ByteArray(size)
+            var offset = 0
+            while (offset < size) {
+                val read = input.read(buffer, offset, size - offset)
+                if (read <= 0) break
+                offset += read
             }
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
+            buffer.copyOf(offset)
         }
     }
 

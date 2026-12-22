@@ -100,6 +100,13 @@ object AliyunRegions {
     }
 }
 
+internal class MonitorSettings(
+    val id: String,
+    val secret: String,
+    val limitGb: Double,
+    val minimumBalance: Double,
+)
+
 class OssSettingsStore(context: Context) {
 
     private val securePrefs: SharedPreferences by lazy {
@@ -117,6 +124,25 @@ class OssSettingsStore(context: Context) {
 
     private val appPrefs: SharedPreferences =
         context.getSharedPreferences("oss_app_prefs", Context.MODE_PRIVATE)
+
+    private val _monitor by lazy {
+        MutableStateFlow(MonitorSettings(
+            securePrefs.getString("monitor_id", null).orEmpty(),
+            securePrefs.getString("monitor_secret", null).orEmpty(),
+            appPrefs.getString("traffic_limit", null)?.toDoubleOrNull() ?: 0.0,
+            appPrefs.getString("balance_limit", null)?.toDoubleOrNull() ?: 0.0,
+        ))
+    }
+    internal val monitor: StateFlow<MonitorSettings> get() = _monitor
+
+    internal fun saveMonitor(value: MonitorSettings) {
+        require(value.id.isBlank() == value.secret.isBlank())
+        securePrefs.edit().putString("monitor_id", value.id)
+            .putString("monitor_secret", value.secret).apply()
+        appPrefs.edit().putString("traffic_limit", value.limitGb.toString())
+            .putString("balance_limit", value.minimumBalance.toString()).apply()
+        _monitor.value = value
+    }
 
     private val _config: MutableStateFlow<OssConfig>
 

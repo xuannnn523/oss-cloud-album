@@ -43,6 +43,17 @@
 
 ---
 
+## 流量与费用
+
+打开 **设置 → 流量与费用 → 查看详情**。切换 Bucket 后，本地统计和云端监控跟随当前 Bucket，账单和余额属于查询账号。
+
+- **本地实时**按北京时间统计本机 OSS 请求体和成功响应体的字节数，覆盖预览、播放、下载、分片上传和重试。缓存命中、HTTP 头、TLS 开销与标准内网 Endpoint 不计入。数据按 Bucket 汇总，从启用统计起算，卸载或清除应用数据会重置。统计实时更新，磁盘写入合并约 0.5 秒，异常退出可能损失最后一小段记录。
+- **云端监控估算**使用 [InternetSend](https://help.aliyun.com/zh/oss/user-guide/access-monitoring-data)，包括其他设备访问同一 Bucket 的公网流出。分钟数据约延迟 1 分钟。两种估算均按 1 GB = 1024³ 字节，仅计算下载，00:00–08:00 每 GB 0.25 元，08:00–24:00 每 GB 0.50 元。地区、套餐、优惠与其他计费项目可能影响实际费用。
+- **官方账单实扣**约延迟 1–3 小时。[DescribeInstanceBill](https://help.aliyun.com/zh/user-center/developer-reference/api-bssopenapi-2017-12-14-describeinstancebill) 统计账号全部 OSS 应付、优惠券和资源包抵扣。[QueryBill](https://help.aliyun.com/zh/user-center/developer-reference/api-bssopenapi-2017-12-14-querybill) 汇总本账期 PaymentAmount，今日实扣按付款时间筛选，非零付款缺少日期时显示「—」。可用余额来自 QueryAccountBalance。
+- 展开详情触发查询，监控缓存 5 分钟，费用和余额缓存 30 分钟。手动刷新也遵守缓存时间。点击 **提醒与只读密钥** 可设每月下载量和余额下限，0 表示关闭。下载达到阈值时在应用内提醒，余额在查询后提示。
+
+默认使用已保存的 OSS 凭据。建议在同一阿里云账号下创建独立 RAM 用户，在 **RAM 控制台 → 用户 → 添加权限** 中按需授予 `AliyunCloudMonitorReadOnlyAccess` 和 [`AliyunBSSReadOnlyAccess`](https://help.aliyun.com/zh/user-center/developer-reference/api-calling-authorization)。费用只读策略允许查看账号级财务数据。将独立密钥填入应用内的监控表单，密钥使用已有加密存储，清空两项并保存可恢复复用。缺少权限时仍可使用本地统计及原有同步功能。
+
 ## 🔐 阿里云 RAM 子账号最小权限配置（推荐）
 
 为了保障云端数据安全，强烈建议在阿里云控制台创建一个**仅限访问相册 Bucket 的 RAM 子账号**，填入 App 的 AccessKey 中（App 本地使用 Android Keystore 硬件级 `AES256-GCM` 加密存储）：
@@ -124,6 +135,16 @@ oss-cloud-album/
 - **JDK 17**
 - **Android SDK** (`compileSdk = 35`, `minSdk = 26`)
 - **Gradle 8.9+**
+
+### 单元测试与调试包
+
+设置 `JAVA_HOME` 指向包含 jlink 的完整 JDK，`ANDROID_HOME` 指向 Android SDK。在仓库根目录执行以下命令，无需任何阿里云凭据。
+
+```bash
+gradle :app:test :app:assembleDebug
+```
+
+调试包位于 `app/build/outputs/apk/debug/app-debug.apk`，测试报告位于 `app/build/reports/tests/`。
 
 ### 配置正式签名（可选）
 如需使用自定义正式签名密钥（保证后续版本可无缝覆盖安装），在项目根目录创建 `keystore/keystore.properties`（已被 `.gitignore` 自动忽略，不会上传至仓库）：

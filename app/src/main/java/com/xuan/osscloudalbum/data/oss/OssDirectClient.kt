@@ -29,10 +29,13 @@ import com.alibaba.sdk.android.oss.model.PutObjectResult
 import com.alibaba.sdk.android.oss.model.ResumableUploadRequest
 import com.alibaba.sdk.android.oss.model.ResumableUploadResult
 import com.xuan.osscloudalbum.data.db.CloudObjectEntity
+import com.xuan.osscloudalbum.data.monitor.MeterInterceptor
+import com.xuan.osscloudalbum.data.monitor.TrafficMeter
 import com.xuan.osscloudalbum.data.prefs.OssConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
@@ -41,6 +44,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -55,7 +59,10 @@ data class RemoteAppUpdateInfo(
     val publishedAt: String,
 )
 
-class OssDirectClient(private val appContext: Context) {
+class OssDirectClient internal constructor(
+    private val appContext: Context,
+    private val traffic: TrafficMeter,
+) {
 
     @Volatile
     private var cachedKey: String? = null
@@ -64,7 +71,7 @@ class OssDirectClient(private val appContext: Context) {
     private var cachedClient: OSS? = null
 
     private fun getOrCreateClient(config: OssConfig): OSS {
-        val signature = "${config.endpoint}|${config.accessKeyId}|${config.accessKeySecret}"
+        val signature = "${config.bucketName}|${config.endpoint}|${config.accessKeyId}|${config.accessKeySecret}"
         val existing = cachedClient
         if (existing != null && cachedKey == signature) {
             return existing
@@ -73,11 +80,22 @@ class OssDirectClient(private val appContext: Context) {
             val recheck = cachedClient
             if (recheck != null && cachedKey == signature) return recheck
 
+            val bucket = config.bucketName
             val clientConfig = ClientConfiguration().apply {
                 connectionTimeout = 30_000
                 socketTimeout = 90_000
                 maxConcurrentRequest = 6
                 maxErrorRetry = 3
+                // Mirror the SDK's default transport settings. Keep progress and checkpoint logic intact.
+                okHttpClient = OkHttpClient.Builder()
+                    .connectTimeout(connectionTimeout.toLong(), TimeUnit.MILLISECONDS)
+                    .readTimeout(socketTimeout.toLong(), TimeUnit.MILLISECONDS)
+                    .writeTimeout(socketTimeout.toLong(), TimeUnit.MILLISECONDS)
+                    .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 6 })
+                    .followRedirects(false).followSslRedirects(false)
+                    .retryOnConnectionFailure(false)
+                    .addNetworkInterceptor(MeterInterceptor({ bucket }, traffic::record))
+                    .build()
             }
             @Suppress("DEPRECATION")
             val provider = OSSPlainTextAKSKCredentialProvider(
@@ -151,7 +169,7 @@ class OssDirectClient(private val appContext: Context) {
         try {
             val tempCfg = OssConfig(
                 endpoint = serviceEndpoint.ifBlank { "https://oss-cn-hangzhou.aliyuncs.com" },
-                bucketName = "placeholder",
+                bucketName = "", // Account-level discovery is outside any bucket.
                 accessKeyId = accessKeyId.trim(),
                 accessKeySecret = accessKeySecret.trim(),
             )

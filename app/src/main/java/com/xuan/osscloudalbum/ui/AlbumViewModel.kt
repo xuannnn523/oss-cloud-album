@@ -13,8 +13,10 @@ import com.xuan.osscloudalbum.data.db.SyncedMediaEntity
 import com.xuan.osscloudalbum.data.local.LocalAlbumFolder
 import com.xuan.osscloudalbum.data.local.LocalMediaItem
 import com.xuan.osscloudalbum.data.local.LocalMediaScanner
+import com.xuan.osscloudalbum.data.monitor.MonitorRepository
 import com.xuan.osscloudalbum.data.oss.OssDirectClient
 import com.xuan.osscloudalbum.data.oss.RemoteAppUpdateInfo
+import com.xuan.osscloudalbum.data.prefs.MonitorSettings
 import com.xuan.osscloudalbum.data.prefs.OssConfig
 import com.xuan.osscloudalbum.sync.AlbumSyncWorker
 import com.xuan.osscloudalbum.sync.SyncProgressState
@@ -79,6 +81,12 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
     private val mediaDao = container.mediaDao
     private val ossClient = container.ossClient
     private val localScanner = container.localScanner
+
+    internal val monitoring = MonitorRepository()
+    internal val localUsage = container.traffic.usage.asStateFlow()
+    internal val monitorSettings = settingsStore.monitor
+    internal fun saveMonitor(value: MonitorSettings) =
+        settingsStore.saveMonitor(value)
 
     val ossConfig: StateFlow<OssConfig> = settingsStore.config
     val syncProgress: StateFlow<SyncProgressState> = SyncStateBus.state
@@ -256,6 +264,9 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
     val totalCloudStats: StateFlow<Pair<Int, Long>> = totalCloudStatsInternal
 
     init {
+        viewModelScope.launch {
+            container.traffic.alerts.collect { _events.emit(it) }
+        }
         // Automatically close full-screen viewer whenever current photo list becomes empty
         viewModelScope.launch {
             filteredCloudObjects.collect { list ->
