@@ -1,8 +1,11 @@
 package com.xuan.osscloudalbum.ui
 
 import android.app.Application
+import android.content.ContentUris
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -21,10 +24,14 @@ import com.xuan.osscloudalbum.data.prefs.OssConfig
 import com.xuan.osscloudalbum.sync.AlbumSyncWorker
 import com.xuan.osscloudalbum.sync.SyncProgressState
 import com.xuan.osscloudalbum.sync.SyncStateBus
+import com.xuan.osscloudalbum.util.CacheKeyUtils
 import com.xuan.osscloudalbum.util.FormatUtils
+import com.xuan.osscloudalbum.util.LocalMediaRef
+import com.xuan.osscloudalbum.util.LocalMediaReuseIndex
 import com.xuan.osscloudalbum.util.MediaDetailedInfo
 import com.xuan.osscloudalbum.util.MediaInspector
 import com.xuan.osscloudalbum.util.MotionPhotoHelper
+import com.xuan.osscloudalbum.util.MotionPhotoProbeResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -46,6 +53,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Represents a single visual entry in the Cloud Album timeline:
@@ -256,6 +264,109 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
     val recentLogs: StateFlow<List<SyncedMediaEntity>> = activeBucketFlow.flatMapLatest { bucket ->
         if (bucket.isBlank()) flowOf(emptyList()) else mediaDao.observeRecentLogs(bucket)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _invalidLocalKeys = MutableStateFlow<Set<String>>(emptySet())
+    val invalidLocalKeys: StateFlow<Set<String>> = _invalidLocalKeys.asStateFlow()
+
+    private val motionProbePrefs by lazy {
+        getApplication<Application>().getSharedPreferences("motion_photo_probe_cache", Context.MODE_PRIVATE)
+    }
+    private val motionProbeMemoryCache = ConcurrentHashMap<String, MotionPhotoProbeResult>()
+
+    /**
+     * Lightweight `objectKey -> LocalMediaRef` map built from local MediaStore scan results
+     * and `synced_media` records so already-local photos/videos open with 0 public egress traffic.
+     */
+    val localMediaIndex: StateFlow<Map<String, LocalMediaRef>> = combine(
+        activeBucketFlow.flatMapLatest { bucket ->
+            if (bucket.isBlank()) flowOf(emptyList()) else mediaDao.observeSyncedMedia(bucket)
+        },
+        _localFolders,
+        ossConfig.map { it.rootPrefix }.distinctUntilChanged(),
+    ) { syncedRows, folders, rootPrefix ->
+        val map = HashMap<String, LocalMediaRef>(syncedRows.size + 256)
+        for (folder in folders) {
+            for (item in folder.items) {
+                val key = ossClient.buildObjectKey(rootPrefix, item.relativePath, item.displayName)
+                map[key] = LocalMediaRef(
+                    uriString = item.contentUri.toString(),
+                    sizeBytes = item.sizeBytes,
+                    isVideo = item.isVideo,
+                )
+                item.companionLiveVideo?.let { comp ->
+                    val compKey = ossClient.buildObjectKey(rootPrefix, comp.relativePath, comp.displayName)
+                    map[compKey] = LocalMediaRef(
+                        uriString = comp.contentUri.toString(),
+                        sizeBytes = comp.sizeBytes,
+                        isVideo = true,
+                    )
+                }
+            }
+        }
+        for (row in syncedRows) {
+            if (row.objectKey in map || row.mediaStoreId <= 0L || row.sizeBytes <= 0L) continue
+            val ext = row.displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val isVid = row.mimeType.startsWith("video/", ignoreCase = true) ||
+                ext in OssDirectClient.VIDEO_EXTENSIONS
+            val uri = if (isVid) {
+                ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, row.mediaStoreId)
+            } else {
+                ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, row.mediaStoreId)
+            }
+            map[row.objectKey] = LocalMediaRef(
+                uriString = uri.toString(),
+                sizeBytes = row.sizeBytes,
+                isVideo = isVid,
+            )
+        }
+        map
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    fun markLocalUriFailed(objectKey: String) {
+        if (objectKey.isBlank()) return
+        val current = _invalidLocalKeys.value
+        if (objectKey !in current) {
+            _invalidLocalKeys.value = current + objectKey
+        }
+    }
+
+    fun resolveLocalMediaUri(
+        item: CloudObjectEntity,
+        index: Map<String, LocalMediaRef> = localMediaIndex.value,
+        invalidKeys: Set<String> = _invalidLocalKeys.value,
+    ): Uri? {
+        val uriStr = LocalMediaReuseIndex.resolveLocalUriIfMatched(
+            objectKey = item.objectKey,
+            expectedSizeBytes = item.sizeBytes,
+            localIndex = index,
+            invalidatedKeys = invalidKeys,
+        ) ?: return null
+        return runCatching { Uri.parse(uriStr) }.getOrNull()
+    }
+
+    fun getCachedOriginalFile(item: CloudObjectEntity): File? {
+        return ossClient.getCachedOriginalFile(
+            bucketName = item.bucketName,
+            objectKey = item.objectKey,
+            eTag = item.eTag,
+            expectedSizeBytes = item.sizeBytes,
+        )
+    }
+
+    fun getImageInfoUrl(item: CloudObjectEntity): String? {
+        if (item.isVideo) return null
+        return ossClient.presignImageInfoUrl(ossConfig.value, item.objectKey, item.sizeBytes)
+    }
+
+    private fun isLocalUriReadable(uri: Uri): Boolean {
+        return try {
+            getApplication<Application>().contentResolver
+                .openAssetFileDescriptor(uri, "r")
+                ?.use { true } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     private val totalCloudStatsInternal = deduplicatedCloudTimelineFlow
         .map { list -> list.size to list.sumOf { it.totalSizeBytes } }
@@ -1284,13 +1395,25 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
                 var hasVideo = false
                 var hasImage = false
                 for (item in items.take(18)) {
-                    val file = ossClient.prepareShareableFile(cfg, item.primary.objectKey, item.fileName)
-                    val uri = FileProvider.getUriForFile(
-                        app,
-                        "${app.packageName}.fileprovider",
-                        file,
-                    )
-                    uris.add(uri)
+                    val localUri = resolveLocalMediaUri(item.primary)
+                    val shareUri = if (localUri != null && withContext(Dispatchers.IO) { isLocalUriReadable(localUri) }) {
+                        localUri
+                    } else {
+                        if (localUri != null) markLocalUriFailed(item.primary.objectKey)
+                        val file = ossClient.prepareShareableFile(
+                            config = cfg,
+                            objectKey = item.primary.objectKey,
+                            fileName = item.fileName,
+                            eTag = item.primary.eTag,
+                            expectedSizeBytes = item.primary.sizeBytes,
+                        )
+                        FileProvider.getUriForFile(
+                            app,
+                            "${app.packageName}.fileprovider",
+                            file,
+                        )
+                    }
+                    uris.add(shareUri)
                     if (item.isVideo) hasVideo = true else hasImage = true
                 }
                 val mime = when {
@@ -1331,12 +1454,24 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _events.tryEmit("正在准备原图壁纸…")
             try {
-                val file = ossClient.prepareShareableFile(cfg, item.primary.objectKey, item.fileName)
-                val uri = FileProvider.getUriForFile(
-                    app,
-                    "${app.packageName}.fileprovider",
-                    file,
-                )
+                val localUri = resolveLocalMediaUri(item.primary)
+                val uri = if (localUri != null && withContext(Dispatchers.IO) { isLocalUriReadable(localUri) }) {
+                    localUri
+                } else {
+                    if (localUri != null) markLocalUriFailed(item.primary.objectKey)
+                    val file = ossClient.prepareShareableFile(
+                        config = cfg,
+                        objectKey = item.primary.objectKey,
+                        fileName = item.fileName,
+                        eTag = item.primary.eTag,
+                        expectedSizeBytes = item.primary.sizeBytes,
+                    )
+                    FileProvider.getUriForFile(
+                        app,
+                        "${app.packageName}.fileprovider",
+                        file,
+                    )
+                }
                 val wallIntent = Intent(Intent.ACTION_ATTACH_DATA).apply {
                     setDataAndType(uri, "image/*")
                     putExtra("mimeType", "image/*")
@@ -1385,21 +1520,135 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
         app.startActivity(chooser)
     }
 
-    /**
-     * Resolves single-file embedded Motion Photo MP4 (for Xiaomi/Samsung/Google single-file Live Photos)
-     * when `companionLiveVideo` is null.
-     */
-    suspend fun extractSingleFileMotionVideoIfAny(item: CloudObjectEntity): File? {
-        if (item.isVideo) return null
-        val ext = item.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        if (ext !in setOf("jpg", "jpeg", "heic", "heif")) return null
-        return try {
-            val originalFile = ossClient.downloadToCacheFile(ossConfig.value, item.objectKey)
-            MotionPhotoHelper.extractEmbeddedVideoIfPresent(
-                getApplication(),
-                originalFile,
-                "${item.bucketName}|${item.objectKey}",
+    private fun readCachedMotionProbe(cacheKey: String): MotionPhotoProbeResult? {
+        motionProbeMemoryCache[cacheKey]?.let { return it }
+        val raw = motionProbePrefs.getString(cacheKey, null) ?: return null
+        val parsed = when {
+            raw == "0" -> MotionPhotoProbeResult(isMotionPhoto = false, tailVideoLength = null)
+            raw == "1" -> MotionPhotoProbeResult(isMotionPhoto = true, tailVideoLength = null)
+            raw.startsWith("1:") -> MotionPhotoProbeResult(
+                isMotionPhoto = true,
+                tailVideoLength = raw.removePrefix("1:").toLongOrNull(),
             )
+            else -> null
+        } ?: return null
+        motionProbeMemoryCache[cacheKey] = parsed
+        return parsed
+    }
+
+    private fun saveCachedMotionProbe(cacheKey: String, result: MotionPhotoProbeResult) {
+        motionProbeMemoryCache[cacheKey] = result
+        val encoded = when {
+            !result.isMotionPhoto -> "0"
+            result.tailVideoLength != null -> "1:${result.tailVideoLength}"
+            else -> "1"
+        }
+        motionProbePrefs.edit().putString(cacheKey, encoded).apply()
+    }
+
+    /**
+     * Lightweight header-only Motion Photo probe (max 256 KB Range GET, cached by bucket+key+eTag).
+     * Never downloads full original images during viewer swipes.
+     */
+    suspend fun probeSingleFileMotionPhoto(item: CloudObjectEntity): MotionPhotoProbeResult {
+        if (item.isVideo || !MotionPhotoHelper.isCandidateFileName(item.fileName)) {
+            return MotionPhotoProbeResult(isMotionPhoto = false)
+        }
+        val probeKey = CacheKeyUtils.motionProbeCacheKey(item.bucketName, item.objectKey, item.eTag)
+        readCachedMotionProbe(probeKey)?.let { return it }
+
+        // 1. Check local MediaStore URI first (0 network traffic)
+        val localUri = resolveLocalMediaUri(item)
+        if (localUri != null) {
+            val localProbe = MotionPhotoHelper.probeLocalUri(getApplication(), localUri)
+            if (localProbe != null) {
+                saveCachedMotionProbe(probeKey, localProbe)
+                return localProbe
+            } else {
+                markLocalUriFailed(item.objectKey)
+            }
+        }
+
+        // 2. Check already-cached original file (0 network traffic)
+        val cachedOriginal = getCachedOriginalFile(item)
+        if (cachedOriginal != null) {
+            val cachedProbe = MotionPhotoHelper.probeLocalFile(cachedOriginal)
+            saveCachedMotionProbe(probeKey, cachedProbe)
+            return cachedProbe
+        }
+
+        // 3. Lightweight 256 KB Range GET of XMP header
+        val originalUrl = getOriginalUrl(item) ?: return MotionPhotoProbeResult(isMotionPhoto = false)
+        val headerBytes = ossClient.fetchRangeBytes(
+            presignedUrl = originalUrl,
+            start = 0L,
+            endInclusive = (MotionPhotoHelper.HEADER_PROBE_BYTES - 1).toLong(),
+        ) ?: return MotionPhotoProbeResult(isMotionPhoto = false)
+
+        val result = MotionPhotoHelper.probeHeaderBytes(headerBytes)
+        saveCachedMotionProbe(probeKey, result)
+        return result
+    }
+
+    /**
+     * On-demand extraction of a single-file Motion Photo's embedded MP4 tail segment.
+     * Called ONLY when the user explicitly clicks/long-presses to play a confirmed Motion Photo.
+     */
+    suspend fun resolveSingleFileMotionVideo(
+        item: CloudObjectEntity,
+        probe: MotionPhotoProbeResult,
+    ): File? {
+        if (item.isVideo || !probe.isMotionPhoto) return null
+        val app = getApplication<Application>()
+        val cacheKey = CacheKeyUtils.motionProbeCacheKey(item.bucketName, item.objectKey, item.eTag)
+
+        // 1. Reuse already-extracted motion video cache
+        MotionPhotoHelper.getCachedMotionVideoFile(app, cacheKey)?.let { return it }
+
+        // 2. Extract from local MediaStore URI (0 network traffic)
+        val localUri = resolveLocalMediaUri(item)
+        if (localUri != null) {
+            val fromLocal = MotionPhotoHelper.extractEmbeddedVideoFromUri(app, localUri, cacheKey)
+            if (fromLocal != null) return fromLocal
+        }
+
+        // 3. Extract from already-cached original file (0 network traffic)
+        val cachedOriginal = getCachedOriginalFile(item)
+        if (cachedOriginal != null) {
+            val fromCached = MotionPhotoHelper.extractEmbeddedVideoIfPresent(app, cachedOriginal, cacheKey)
+            if (fromCached != null) return fromCached
+        }
+
+        // 4. Tail-only HTTP Range fetch for the embedded MP4 segment
+        val tailLen = probe.tailVideoLength
+        val originalUrl = getOriginalUrl(item)
+        if (tailLen != null && item.sizeBytes > 0L && !originalUrl.isNullOrBlank()) {
+            val tailRange = MotionPhotoHelper.calculateTailByteRange(item.sizeBytes, tailLen)
+            if (tailRange != null) {
+                val outFile = MotionPhotoHelper.motionVideoCacheFile(app, cacheKey)
+                val ok = ossClient.downloadRangeToFile(
+                    presignedUrl = originalUrl,
+                    start = tailRange.first,
+                    endInclusive = tailRange.last,
+                    targetFile = outFile,
+                )
+                if (ok && MotionPhotoHelper.isValidMp4File(outFile)) {
+                    return outFile
+                } else {
+                    outFile.delete()
+                }
+            }
+        }
+
+        // 5. Safe fallback when header couldn't pinpoint offset or tail check failed
+        return try {
+            val fullFile = ossClient.downloadToCacheFile(
+                config = ossConfig.value,
+                objectKey = item.objectKey,
+                eTag = item.eTag,
+                expectedSizeBytes = item.sizeBytes,
+            )
+            MotionPhotoHelper.extractEmbeddedVideoIfPresent(app, fullFile, cacheKey)
         } catch (_: Exception) {
             null
         }
@@ -1409,7 +1658,8 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
      * Inspects detailed EXIF camera device, lens, aperture/shutter/ISO, and GPS location address.
      */
     suspend fun loadMediaDetails(item: CloudDisplayItem, hasEmbeddedLive: Boolean): MediaDetailedInfo {
-        val cfg = ossConfig.value
+        val localUri = resolveLocalMediaUri(item.primary)
+        val cachedOriginal = getCachedOriginalFile(item.primary)
         return MediaInspector.inspectCloudMedia(
             context = getApplication(),
             fileName = item.fileName,
@@ -1422,9 +1672,10 @@ class AlbumViewModel(application: Application) : AndroidViewModel(application) {
             companionSizeBytes = item.companionLiveVideo?.sizeBytes ?: 0L,
             fallbackTakenMillis = item.takenAtMillis,
             presignedOriginalUrl = getOriginalUrl(item.primary),
-            downloadFullFileFallback = {
-                ossClient.downloadToCacheFile(cfg, item.primary.objectKey)
-            },
+            presignedImageInfoUrl = getImageInfoUrl(item.primary),
+            localUri = localUri,
+            existingCachedFile = cachedOriginal,
+            onLocalUriFailed = { markLocalUriFailed(item.primary.objectKey) },
         )
     }
 

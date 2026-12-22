@@ -32,18 +32,22 @@ import com.xuan.osscloudalbum.data.db.CloudObjectEntity
 import com.xuan.osscloudalbum.data.monitor.MeterInterceptor
 import com.xuan.osscloudalbum.data.monitor.TrafficMeter
 import com.xuan.osscloudalbum.data.prefs.OssConfig
+import com.xuan.osscloudalbum.util.CacheKeyUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -536,8 +540,10 @@ class OssDirectClient internal constructor(
         config: OssConfig,
         objectKey: String,
         fileName: String,
+        eTag: String = "",
+        expectedSizeBytes: Long = 0L,
     ): File = withContext(Dispatchers.IO) {
-        val rawCached = downloadToCacheFile(config, objectKey)
+        val rawCached = downloadToCacheFile(config, objectKey, eTag, expectedSizeBytes)
         val shareDir = File(appContext.cacheDir, "share_exports").apply { mkdirs() }
         val safeName = fileName.replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { rawCached.name }
         val target = File(shareDir, safeName)
@@ -554,21 +560,16 @@ class OssDirectClient internal constructor(
         sizeBytes: Long = 0L,
     ): String? {
         if (!config.isConfigured) return null
-        // Aliyun OSS x-oss-process image resize has a 20MB source image limit
-        if (!isVideo && sizeBytes >= 19L * 1024L * 1024L) {
+        val processParam = resolveThumbnailProcess(objectKey, isVideo, sizeBytes)
+        if (processParam == null) {
             return presignOriginalUrl(config, objectKey)
         }
         return try {
             val oss = getOrCreateClient(config)
-            val ext = objectKey.substringAfterLast('.', "").lowercase()
             val req = GeneratePresignedUrlRequest(config.bucketName, objectKey).apply {
                 method = HttpMethod.GET
                 expiration = 3600L
-                process = when {
-                    isVideo -> "video/snapshot,t_1000,f_jpg,w_480,m_fast"
-                    ext == "gif" || ext == "dng" -> null
-                    else -> "image/resize,m_lfit,w_480,q_80/auto-orient,1/format,webp"
-                }
+                process = processParam
             }
             oss.presignConstrainedObjectURL(req)
         } catch (_: Exception) {
@@ -577,8 +578,8 @@ class OssDirectClient internal constructor(
     }
 
     /**
-     * Generates a full-aspect-ratio (no-crop `m_lfit`), EXIF-auto-oriented QHD+ (2560px long edge)
-     * preview URL so 50MP/200MP/HEIC photos render completely and sharply across all Android GPUs.
+     * Generates a full-aspect-ratio (no-crop `m_lfit`), EXIF-auto-oriented 2048px WebP
+     * preview URL to dramatically cut egress traffic while preserving on-demand lossless "原图".
      */
     fun presignPreviewUrl(
         config: OssConfig,
@@ -587,27 +588,42 @@ class OssDirectClient internal constructor(
         sizeBytes: Long = 0L,
     ): String? {
         if (!config.isConfigured) return null
-        if (isVideo || sizeBytes >= 19L * 1024L * 1024L) {
-            return presignOriginalUrl(config, objectKey)
-        }
+        val processParam = resolvePreviewProcess(objectKey, isVideo, sizeBytes)
+            ?: return presignOriginalUrl(config, objectKey)
         return try {
             val oss = getOrCreateClient(config)
-            val ext = objectKey.substringAfterLast('.', "").lowercase()
-            if (ext == "gif" || ext == "dng") {
-                return presignOriginalUrl(config, objectKey)
-            }
             val req = GeneratePresignedUrlRequest(config.bucketName, objectKey).apply {
                 method = HttpMethod.GET
                 expiration = 3600L
-                process = if (ext == "heic" || ext == "heif" || ext == "avif") {
-                    "image/resize,m_lfit,l_2560,q_92/auto-orient,1/format,jpg"
-                } else {
-                    "image/resize,m_lfit,l_2560,q_92/auto-orient,1"
-                }
+                process = processParam
             }
             oss.presignConstrainedObjectURL(req)
         } catch (_: Exception) {
             presignOriginalUrl(config, objectKey)
+        }
+    }
+
+    /**
+     * Generates a lightweight OSS `image/info` URL (~1-3 KB JSON metadata) for EXIF/dimension
+     * inspection without downloading multi-megabyte HEIC/DNG originals.
+     */
+    fun presignImageInfoUrl(
+        config: OssConfig,
+        objectKey: String,
+        sizeBytes: Long = 0L,
+    ): String? {
+        if (!config.isConfigured) return null
+        if (sizeBytes >= OSS_IMAGE_PROCESS_MAX_BYTES) return null
+        return try {
+            val oss = getOrCreateClient(config)
+            val req = GeneratePresignedUrlRequest(config.bucketName, objectKey).apply {
+                method = HttpMethod.GET
+                expiration = 3600L
+                process = "image/info"
+            }
+            oss.presignConstrainedObjectURL(req)
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -621,27 +637,159 @@ class OssDirectClient internal constructor(
         }
     }
 
+    private fun buildOriginalCacheFile(bucketName: String, objectKey: String, eTag: String): File {
+        val cacheDir = File(appContext.cacheDir, "cloud_originals").apply { mkdirs() }
+        val ext = objectKey.substringAfterLast('.', "jpg")
+            .lowercase(Locale.ROOT)
+            .replace(Regex("""[^0-9a-z]"""), "")
+            .ifBlank { "jpg" }
+        val cleanTag = CacheKeyUtils.sanitizeETag(eTag)
+        val keySeed = if (cleanTag.isNotEmpty()) "$bucketName|$objectKey|$cleanTag" else "$bucketName|$objectKey"
+        return File(cacheDir, "${keySeed.hashCode().toUInt().toString(16)}.$ext")
+    }
+
     /**
-     * Downloads original bytes to app cache so vivo Motion Photos can inspect/play embedded MP4.
+     * Returns an already-cached original file from `cacheDir/cloud_originals` if present and valid,
+     * refreshing its modification timestamp for LRU retention. Zero network traffic.
+     */
+    fun getCachedOriginalFile(
+        bucketName: String,
+        objectKey: String,
+        eTag: String = "",
+        expectedSizeBytes: Long = 0L,
+    ): File? {
+        val cacheFile = buildOriginalCacheFile(bucketName, objectKey, eTag)
+        if (!cacheFile.exists() || cacheFile.length() <= 0L) return null
+        if (expectedSizeBytes > 0L && cacheFile.length() != expectedSizeBytes) return null
+        cacheFile.setLastModified(System.currentTimeMillis())
+        return cacheFile
+    }
+
+    /**
+     * Downloads original bytes to app cache (`cloud_originals`) with atomic write and 512 MB LRU eviction.
      */
     suspend fun downloadToCacheFile(
         config: OssConfig,
         objectKey: String,
+        eTag: String = "",
+        expectedSizeBytes: Long = 0L,
     ): File = withContext(Dispatchers.IO) {
-        val cacheDir = File(appContext.cacheDir, "cloud_originals").apply { mkdirs() }
-        val ext = objectKey.substringAfterLast('.', "jpg")
-        val cacheFile = File(cacheDir, "${objectKey.hashCode().toUInt().toString(16)}.$ext")
-        if (cacheFile.exists() && cacheFile.length() > 0L) {
-            return@withContext cacheFile
+        getCachedOriginalFile(config.bucketName, objectKey, eTag, expectedSizeBytes)?.let {
+            return@withContext it
         }
-        val oss = getOrCreateClient(config)
-        val result = oss.getObject(GetObjectRequest(config.bucketName, objectKey))
-        result.objectContent.use { input ->
-            FileOutputStream(cacheFile).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
+        val cacheFile = buildOriginalCacheFile(config.bucketName, objectKey, eTag)
+        val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+        tmpFile.delete()
+        try {
+            val oss = getOrCreateClient(config)
+            val result = oss.getObject(GetObjectRequest(config.bucketName, objectKey))
+            result.objectContent.use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
             }
+            cacheFile.delete()
+            if (!tmpFile.renameTo(cacheFile)) {
+                tmpFile.copyTo(cacheFile, overwrite = true)
+                tmpFile.delete()
+            }
+            cacheFile.setLastModified(System.currentTimeMillis())
+            cacheFile.parentFile?.let { evictDirectoryLru(it, CLOUD_ORIGINALS_MAX_BYTES) }
+            cacheFile
+        } catch (e: Exception) {
+            tmpFile.delete()
+            throw e
         }
-        cacheFile
+    }
+
+    /**
+     * Performs a lightweight HTTP Range GET via the metered OkHttp client.
+     */
+    suspend fun fetchRangeBytes(
+        presignedUrl: String,
+        start: Long,
+        endInclusive: Long,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        if (presignedUrl.isBlank() || start < 0L || endInclusive < start) return@withContext null
+        val maxLen = (endInclusive - start + 1L).coerceAtMost(4L * 1024L * 1024L).toInt()
+        val request = Request.Builder()
+            .url(presignedUrl)
+            .header("Range", "bytes=$start-$endInclusive")
+            .build()
+        try {
+            traffic.mediaClient.newCall(request).execute().use { response ->
+                if (response.code == 416) return@use byteArrayOf()
+                if (response.code != 206 && !(response.code == 200 && start == 0L)) {
+                    return@use null
+                }
+                val input = response.body?.byteStream() ?: return@use null
+                val buffer = ByteArray(maxLen)
+                var offset = 0
+                while (offset < maxLen) {
+                    val read = input.read(buffer, offset, maxLen - offset)
+                    if (read <= 0) break
+                    offset += read
+                }
+                if (offset == maxLen) buffer else buffer.copyOf(offset)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Streams a specific HTTP byte range directly into [targetFile] via atomic temp file rename.
+     */
+    suspend fun downloadRangeToFile(
+        presignedUrl: String,
+        start: Long,
+        endInclusive: Long,
+        targetFile: File,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (presignedUrl.isBlank() || start < 0L || endInclusive < start) return@withContext false
+        targetFile.parentFile?.mkdirs()
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        tmpFile.delete()
+        val request = Request.Builder()
+            .url(presignedUrl)
+            .header("Range", "bytes=$start-$endInclusive")
+            .build()
+        try {
+            traffic.mediaClient.newCall(request).execute().use { response ->
+                if (response.code != 206 && !(response.code == 200 && start == 0L)) {
+                    return@use false
+                }
+                val input = response.body?.byteStream() ?: return@use false
+                val expectedLen = endInclusive - start + 1L
+                FileOutputStream(tmpFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    var remaining = expectedLen
+                    while (remaining > 0L) {
+                        val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                        val read = input.read(buf, 0, toRead)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                        remaining -= read
+                    }
+                }
+                if (tmpFile.length() <= 0L) {
+                    tmpFile.delete()
+                    return@use false
+                }
+                targetFile.delete()
+                if (!tmpFile.renameTo(targetFile)) {
+                    tmpFile.copyTo(targetFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                true
+            }
+        } catch (_: IOException) {
+            tmpFile.delete()
+            false
+        } catch (_: Exception) {
+            tmpFile.delete()
+            false
+        }
     }
 
     /**
@@ -1079,6 +1227,58 @@ class OssDirectClient internal constructor(
             "https://api.github.com/repos/xuannnn523/oss-cloud-album/releases/latest"
         const val FOLDER_KEEP_FILE = ".oss_folder_keep"
         const val FAVORITES_FOLDER = "收藏/"
+        const val OSS_IMAGE_PROCESS_MAX_BYTES = 19L * 1024L * 1024L
+        const val CLOUD_ORIGINALS_MAX_BYTES = 512L * 1024L * 1024L // 512 MB LRU cap
+
+        const val THUMBNAIL_IMAGE_PROCESS = "image/resize,m_lfit,w_320,q_75/auto-orient,1/format,webp"
+        const val THUMBNAIL_VIDEO_PROCESS = "video/snapshot,t_1000,f_jpg,w_320,m_fast"
+        const val PREVIEW_IMAGE_PROCESS = "image/resize,m_lfit,l_2048,q_85/auto-orient,1/format,webp"
+
+        fun resolveThumbnailProcess(
+            objectKey: String,
+            isVideo: Boolean,
+            sizeBytes: Long = 0L,
+        ): String? {
+            if (!isVideo && sizeBytes >= OSS_IMAGE_PROCESS_MAX_BYTES) return null
+            if (isVideo) return THUMBNAIL_VIDEO_PROCESS
+            val ext = objectKey.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            if (ext == "gif" || ext == "dng") return null
+            return THUMBNAIL_IMAGE_PROCESS
+        }
+
+        fun resolvePreviewProcess(
+            objectKey: String,
+            isVideo: Boolean,
+            sizeBytes: Long = 0L,
+        ): String? {
+            if (isVideo || sizeBytes >= OSS_IMAGE_PROCESS_MAX_BYTES) return null
+            val ext = objectKey.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            if (ext == "gif" || ext == "dng") return null
+            return PREVIEW_IMAGE_PROCESS
+        }
+
+        /**
+         * Evicts oldest-modified files in [dir] until total size is within [maxBytes].
+         * Returns the number of bytes freed.
+         */
+        fun evictDirectoryLru(dir: File, maxBytes: Long = CLOUD_ORIGINALS_MAX_BYTES): Long {
+            if (!dir.exists() || !dir.isDirectory || maxBytes <= 0L) return 0L
+            val files = dir.listFiles()?.filter { it.isFile } ?: return 0L
+            var totalBytes = files.sumOf { it.length() }
+            if (totalBytes <= maxBytes) return 0L
+
+            val targetBytes = (maxBytes * 85L) / 100L
+            var freed = 0L
+            for (file in files.sortedBy { it.lastModified() }) {
+                if (totalBytes <= targetBytes) break
+                val len = file.length()
+                if (file.delete()) {
+                    totalBytes -= len
+                    freed += len
+                }
+            }
+            return freed
+        }
 
         fun compareSemanticVersions(v1: String, v2: String): Int {
             val p1 = parseVersionParts(v1)

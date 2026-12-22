@@ -1,5 +1,6 @@
 package com.xuan.osscloudalbum.ui
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -95,6 +96,7 @@ import com.xuan.osscloudalbum.ui.theme.GlassPillChip
 import com.xuan.osscloudalbum.ui.theme.LocalMacGlass
 import com.xuan.osscloudalbum.ui.theme.horizontalSafeCutoutPadding
 import com.xuan.osscloudalbum.ui.theme.rememberAdaptiveLayoutInfo
+import com.xuan.osscloudalbum.util.CacheKeyUtils
 import com.xuan.osscloudalbum.util.FormatUtils
 
 private sealed interface TimelineGridEntry {
@@ -137,6 +139,8 @@ fun CloudTimelineScreen(
     val totalStats by viewModel.totalCloudStats.collectAsState()
     val syncProgress by viewModel.syncProgress.collectAsState()
     val batchOpState by viewModel.batchCloudOpState.collectAsState()
+    val localMediaIndex by viewModel.localMediaIndex.collectAsState()
+    val invalidLocalKeys by viewModel.invalidLocalKeys.collectAsState()
 
     val haptic = LocalHapticFeedback.current
 
@@ -425,8 +429,12 @@ fun CloudTimelineScreen(
                         is TimelineGridEntry.MediaCell -> {
                             val key = entry.item.objectKey
                             val isSelected = isSelectionMode && key in selectedKeys
+                            val localUri = remember(key, entry.item.primary.sizeBytes, localMediaIndex, invalidLocalKeys) {
+                                viewModel.resolveLocalMediaUri(entry.item.primary, localMediaIndex, invalidLocalKeys)
+                            }
                             CloudThumbnailTile(
                                 item = entry.item,
+                                localUri = localUri,
                                 viewModel = viewModel,
                                 isSelectionMode = isSelectionMode,
                                 isSelected = isSelected,
@@ -985,6 +993,7 @@ fun CloudTimelineScreen(
 @Composable
 private fun CloudThumbnailTile(
     item: CloudDisplayItem,
+    localUri: Uri?,
     viewModel: AlbumViewModel,
     isSelectionMode: Boolean,
     isSelected: Boolean,
@@ -992,8 +1001,16 @@ private fun CloudThumbnailTile(
 ) {
     val context = LocalContext.current
     val glass = LocalMacGlass.current
-    val thumbUrl = remember(item.bucketName, item.objectKey) {
-        viewModel.getThumbnailUrl(item.primary)
+    var localLoadFailed by remember(item.bucketName, item.objectKey, localUri) {
+        mutableStateOf(false)
+    }
+    val useLocal = localUri != null && !localLoadFailed
+    val thumbUrl = remember(item.bucketName, item.objectKey, useLocal) {
+        if (useLocal) null else viewModel.getThumbnailUrl(item.primary)
+    }
+    val cacheKey = remember(item.bucketName, item.objectKey, item.primary.eTag, useLocal) {
+        val prefix = if (useLocal) "lthumb" else "thumb"
+        CacheKeyUtils.coilCacheKey(prefix, item.bucketName, item.objectKey, item.primary.eTag)
     }
     val tileShape = RoundedCornerShape(8.dp)
 
@@ -1009,13 +1026,19 @@ private fun CloudThumbnailTile(
     ) {
         AsyncImage(
             model = ImageRequest.Builder(context)
-                .data(thumbUrl)
-                .diskCacheKey("thumb_${item.bucketName}_${item.objectKey}")
-                .memoryCacheKey("thumb_${item.bucketName}_${item.objectKey}")
+                .data(if (useLocal) localUri else thumbUrl)
+                .diskCacheKey(cacheKey)
+                .memoryCacheKey(cacheKey)
                 .crossfade(true)
                 .build(),
             contentDescription = item.fileName,
             contentScale = ContentScale.Crop,
+            onError = {
+                if (useLocal) {
+                    localLoadFailed = true
+                    viewModel.markLocalUriFailed(item.objectKey)
+                }
+            },
             modifier = Modifier.fillMaxSize(),
         )
 

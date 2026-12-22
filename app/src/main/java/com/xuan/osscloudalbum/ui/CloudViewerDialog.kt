@@ -111,21 +111,29 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
 import coil.size.Size
+import com.xuan.osscloudalbum.OssCloudAlbumApp
 import com.xuan.osscloudalbum.data.db.CloudObjectEntity
 import com.xuan.osscloudalbum.ui.theme.horizontalSafeCutoutPadding
 import com.xuan.osscloudalbum.ui.theme.rememberAdaptiveLayoutInfo
+import com.xuan.osscloudalbum.util.CacheKeyUtils
 import com.xuan.osscloudalbum.util.FormatUtils
 import com.xuan.osscloudalbum.util.MediaDetailedInfo
+import com.xuan.osscloudalbum.util.MotionPhotoProbeResult
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
@@ -166,7 +174,10 @@ fun CloudViewerOverlay(
     }
 
     val haptic = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
     val folders by viewModel.cloudFolders.collectAsState()
+    val localMediaIndex by viewModel.localMediaIndex.collectAsState()
+    val invalidLocalKeys by viewModel.invalidLocalKeys.collectAsState()
     var currentScale by remember { mutableFloatStateOf(1f) }
     var rotationQuarterTurns by remember { mutableIntStateOf(0) }
     var externalZoomCommand by remember { mutableStateOf<Pair<Long, Float>?>(null) }
@@ -197,23 +208,78 @@ fun CloudViewerOverlay(
         return
     }
 
-    // Live Photo video source: either paired dual-file `.mp4` (instant streaming URL!)
-    // OR single-file embedded Motion Photo `.mp4` extracted to cache
+    // Live Photo video source: either paired dual-file `.mp4` (preferring local URI, else streaming URL)
+    // OR single-file embedded Motion Photo probed via 256KB Range header & extracted on-demand on play!
+    val pairedLiveLocalUri = remember(
+        currentItem.bucketName,
+        currentItem.companionLiveVideo?.objectKey,
+        localMediaIndex,
+        invalidLocalKeys,
+    ) {
+        currentItem.companionLiveVideo?.let {
+            viewModel.resolveLocalMediaUri(it, localMediaIndex, invalidLocalKeys)
+        }
+    }
     val pairedLiveVideoUrl = remember(currentItem.bucketName, currentItem.objectKey, currentItem.companionLiveVideo?.objectKey) {
         currentItem.companionLiveVideo?.let { viewModel.getOriginalUrl(it) }
     }
+    var motionProbeResult by remember(currentItem.bucketName, currentItem.objectKey) {
+        mutableStateOf(MotionPhotoProbeResult(isMotionPhoto = false))
+    }
     var embeddedLiveVideoFile by remember(currentItem.bucketName, currentItem.objectKey) {
         mutableStateOf<File?>(null)
+    }
+    var isLoadingLiveVideo by remember(currentItem.bucketName, currentItem.objectKey) {
+        mutableStateOf(false)
     }
     var isPlayingLive by remember(currentItem.bucketName, currentItem.objectKey) {
         mutableStateOf(false)
     }
 
-    val activeLiveVideoUri: Uri? = remember(pairedLiveVideoUrl, embeddedLiveVideoFile) {
+    val hasLiveCapability = !currentItem.isVideo &&
+        (pairedLiveLocalUri != null || !pairedLiveVideoUrl.isNullOrBlank() || motionProbeResult.isMotionPhoto)
+
+    val activeLivePrimaryUri: Uri? = remember(pairedLiveLocalUri, pairedLiveVideoUrl, embeddedLiveVideoFile) {
         when {
+            pairedLiveLocalUri != null -> pairedLiveLocalUri
             !pairedLiveVideoUrl.isNullOrBlank() -> Uri.parse(pairedLiveVideoUrl)
             embeddedLiveVideoFile != null -> Uri.fromFile(embeddedLiveVideoFile)
             else -> null
+        }
+    }
+    val activeLiveFallbackUri: Uri? = remember(pairedLiveLocalUri, pairedLiveVideoUrl) {
+        if (pairedLiveLocalUri != null && !pairedLiveVideoUrl.isNullOrBlank()) {
+            Uri.parse(pairedLiveVideoUrl)
+        } else {
+            null
+        }
+    }
+    val activeLiveCacheKey: String = remember(currentItem.bucketName, currentItem.objectKey, currentItem.companionLiveVideo?.objectKey) {
+        val target = currentItem.companionLiveVideo ?: currentItem.primary
+        CacheKeyUtils.videoCacheKey(target.bucketName, target.objectKey, target.eTag)
+    }
+
+    fun triggerLivePlayback() {
+        if (isPlayingLive) {
+            isPlayingLive = false
+            return
+        }
+        if (activeLivePrimaryUri != null) {
+            isPlayingLive = true
+            return
+        }
+        if (motionProbeResult.isMotionPhoto && !isLoadingLiveVideo) {
+            val targetItem = currentItem.primary
+            val probeSnapshot = motionProbeResult
+            isLoadingLiveVideo = true
+            coroutineScope.launch {
+                val extracted = viewModel.resolveSingleFileMotionVideo(targetItem, probeSnapshot)
+                isLoadingLiveVideo = false
+                if (extracted != null) {
+                    embeddedLiveVideoFile = extracted
+                    isPlayingLive = true
+                }
+            }
         }
     }
 
@@ -231,10 +297,12 @@ fun CloudViewerOverlay(
         externalZoomCommand = null
         loadRawOriginal = false
         isPlayingLive = false
+        isLoadingLiveVideo = false
         embeddedLiveVideoFile = null
+        motionProbeResult = MotionPhotoProbeResult(isMotionPhoto = false)
         detailsInfo = null
         if (!currentItem.isVideo && currentItem.companionLiveVideo == null) {
-            embeddedLiveVideoFile = viewModel.extractSingleFileMotionVideoIfAny(currentItem.primary)
+            motionProbeResult = viewModel.probeSingleFileMotionPhoto(currentItem.primary)
         }
     }
 
@@ -254,10 +322,20 @@ fun CloudViewerOverlay(
             isLoadingDetails = true
             detailsInfo = viewModel.loadMediaDetails(
                 item = currentItem,
-                hasEmbeddedLive = embeddedLiveVideoFile != null,
+                hasEmbeddedLive = motionProbeResult.isMotionPhoto || embeddedLiveVideoFile != null,
             )
             isLoadingDetails = false
         }
+    }
+
+    val currentItemLocalUri = remember(
+        currentItem.bucketName,
+        currentItem.objectKey,
+        currentItem.primary.sizeBytes,
+        localMediaIndex,
+        invalidLocalKeys,
+    ) {
+        viewModel.resolveLocalMediaUri(currentItem.primary, localMediaIndex, invalidLocalKeys)
     }
 
     Box(
@@ -274,28 +352,65 @@ fun CloudViewerOverlay(
         ) { page ->
             val item = items.getOrNull(page) ?: return@HorizontalPager
             val isCurrentPage = pagerState.currentPage == page
+            val pageLocalUri = remember(
+                item.bucketName,
+                item.objectKey,
+                item.primary.sizeBytes,
+                localMediaIndex,
+                invalidLocalKeys,
+            ) {
+                viewModel.resolveLocalMediaUri(item.primary, localMediaIndex, invalidLocalKeys)
+            }
 
             if (item.isVideo) {
                 val videoUrl = remember(item.bucketName, item.objectKey) {
                     viewModel.getOriginalUrl(item.primary)
                 }
-                if (videoUrl != null) {
+                val thumbUrl = remember(item.bucketName, item.objectKey) {
+                    viewModel.getThumbnailUrl(item.primary)
+                }
+                val primaryVideoUri = pageLocalUri ?: videoUrl?.let { Uri.parse(it) }
+                val fallbackVideoUri = if (pageLocalUri != null) videoUrl?.let { Uri.parse(it) } else null
+                val videoCacheKey = remember(item.bucketName, item.objectKey, item.primary.eTag) {
+                    CacheKeyUtils.videoCacheKey(item.bucketName, item.objectKey, item.primary.eTag)
+                }
+                val posterCacheKey = remember(item.bucketName, item.objectKey, item.primary.eTag, pageLocalUri != null) {
+                    CacheKeyUtils.coilCacheKey(
+                        if (pageLocalUri != null) "lthumb" else "thumb",
+                        item.bucketName,
+                        item.objectKey,
+                        item.primary.eTag,
+                    )
+                }
+                if (primaryVideoUri != null) {
                     VideoPlayerSurface(
-                        uri = Uri.parse(videoUrl),
+                        uri = primaryVideoUri,
+                        fallbackUri = fallbackVideoUri,
+                        cacheKey = videoCacheKey,
+                        posterModel = pageLocalUri ?: thumbUrl,
+                        posterCacheKey = posterCacheKey,
                         isActive = isCurrentPage,
                         loop = false,
                         showControls = showChromeBars,
+                        onLocalFallback = { viewModel.markLocalUriFailed(item.objectKey) },
                         onPlaybackEnded = {},
                         onSingleTap = { showChromeBars = !showChromeBars },
                     )
                 }
-            } else if (isCurrentPage && isPlayingLive && activeLiveVideoUri != null) {
+            } else if (isCurrentPage && isPlayingLive && activeLivePrimaryUri != null) {
                 // Plays the Live Photo clip with audio once, then smoothly returns to the crisp HD still photo!
                 VideoPlayerSurface(
-                    uri = activeLiveVideoUri,
+                    uri = activeLivePrimaryUri,
+                    fallbackUri = activeLiveFallbackUri,
+                    cacheKey = activeLiveCacheKey,
+                    posterModel = null,
+                    posterCacheKey = "",
                     isActive = true,
                     loop = false,
                     showControls = false,
+                    onLocalFallback = {
+                        currentItem.companionLiveVideo?.let { viewModel.markLocalUriFailed(it.objectKey) }
+                    },
                     onPlaybackEnded = { isPlayingLive = false },
                     onSingleTap = { isPlayingLive = false },
                 )
@@ -309,15 +424,21 @@ fun CloudViewerOverlay(
                 val thumbUrl = remember(item.bucketName, item.objectKey) {
                     viewModel.getThumbnailUrl(item.primary)
                 }
+                val cachedOriginalFile = remember(item.bucketName, item.objectKey, isCurrentPage, loadRawOriginal) {
+                    if (isCurrentPage && loadRawOriginal) viewModel.getCachedOriginalFile(item.primary) else null
+                }
                 val useRaw = isCurrentPage && loadRawOriginal
                 ZoomableCloudImage(
                     item = item.primary,
+                    localUri = pageLocalUri,
+                    cachedOriginalFile = cachedOriginalFile,
                     displayUrl = if (useRaw) (originalUrl ?: previewUrl) else (previewUrl ?: originalUrl),
                     fallbackOriginalUrl = originalUrl,
                     cachePrefix = if (useRaw) "raw" else "prev",
                     thumbUrl = thumbUrl,
                     rotationDegrees = if (isCurrentPage) (rotationQuarterTurns * 90f) else 0f,
                     externalZoomCommand = if (isCurrentPage) externalZoomCommand else null,
+                    onLocalUriFailed = { viewModel.markLocalUriFailed(item.objectKey) },
                     onToggleBars = {
                         if (isSlideshowPlaying) {
                             isSlideshowPlaying = false
@@ -325,10 +446,10 @@ fun CloudViewerOverlay(
                             showChromeBars = !showChromeBars
                         }
                     },
-                    onLongPressLive = if (isCurrentPage && activeLiveVideoUri != null) {
+                    onLongPressLive = if (isCurrentPage && hasLiveCapability) {
                         {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            isPlayingLive = true
+                            triggerLivePlayback()
                         }
                     } else null,
                     onScaleChanged = { scale ->
@@ -396,7 +517,7 @@ fun CloudViewerOverlay(
                         )
                     }
 
-                    if (activeLiveVideoUri != null) {
+                    if (hasLiveCapability) {
                         Spacer(modifier = Modifier.width(4.dp))
                         Row(
                             modifier = Modifier
@@ -406,19 +527,31 @@ fun CloudViewerOverlay(
                                     else Color.White.copy(alpha = 0.14f)
                                 )
                                 .border(0.6.dp, QuickLookGlassBorder, RoundedCornerShape(14.dp))
-                                .clickable { isPlayingLive = !isPlayingLive }
+                                .clickable { triggerLivePlayback() }
                                 .padding(horizontal = if (adaptive.isNarrowPhone) 8.dp else 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                imageVector = if (isPlayingLive) Icons.Default.StopCircle else Icons.Default.MotionPhotosOn,
-                                contentDescription = null,
-                                tint = Color(0xFF30D158),
-                                modifier = Modifier.size(14.dp),
-                            )
+                            if (isLoadingLiveVideo) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 1.6.dp,
+                                    color = Color(0xFF30D158),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (isPlayingLive) Icons.Default.StopCircle else Icons.Default.MotionPhotosOn,
+                                    contentDescription = null,
+                                    tint = Color(0xFF30D158),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = if (isPlayingLive) "实况中" else "实况",
+                                text = when {
+                                    isLoadingLiveVideo -> "加载中"
+                                    isPlayingLive -> "实况中"
+                                    else -> "实况"
+                                },
                                 color = Color.White,
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -429,7 +562,7 @@ fun CloudViewerOverlay(
                         Spacer(modifier = Modifier.width(4.dp))
                     }
 
-                    if (!currentItem.isVideo && !loadRawOriginal) {
+                    if (!currentItem.isVideo && !loadRawOriginal && currentItemLocalUri == null) {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(14.dp))
@@ -1131,12 +1264,15 @@ private fun MediaDetailsGlassSheet(
 @Composable
 private fun ZoomableCloudImage(
     item: CloudObjectEntity,
+    localUri: Uri?,
+    cachedOriginalFile: File?,
     displayUrl: String?,
     fallbackOriginalUrl: String?,
     cachePrefix: String,
     thumbUrl: String?,
     rotationDegrees: Float = 0f,
     externalZoomCommand: Pair<Long, Float>?,
+    onLocalUriFailed: () -> Unit,
     onToggleBars: () -> Unit,
     onLongPressLive: (() -> Unit)?,
     onScaleChanged: (Float) -> Unit,
@@ -1147,9 +1283,10 @@ private fun ZoomableCloudImage(
     var isPinchingOrDragging by remember(item.bucketName, item.objectKey) { mutableStateOf(false) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
 
+    var localFailed by remember(item.bucketName, item.objectKey, localUri) { mutableStateOf(false) }
     var useFallbackRaw by remember(item.bucketName, item.objectKey, cachePrefix) { mutableStateOf(false) }
-    var hdLoaded by remember(item.bucketName, item.objectKey, cachePrefix) { mutableStateOf(false) }
-    var hdLoading by remember(item.bucketName, item.objectKey, cachePrefix) { mutableStateOf(true) }
+    var hdLoaded by remember(item.bucketName, item.objectKey, cachePrefix, localUri) { mutableStateOf(false) }
+    var hdLoading by remember(item.bucketName, item.objectKey, cachePrefix, localUri) { mutableStateOf(true) }
 
     LaunchedEffect(externalZoomCommand?.first) {
         val cmd = externalZoomCommand ?: return@LaunchedEffect
@@ -1185,15 +1322,22 @@ private fun ZoomableCloudImage(
         label = "zoom_rotation",
     )
 
-    val effectiveUrl = if (useFallbackRaw && fallbackOriginalUrl != null) {
-        fallbackOriginalUrl
-    } else {
-        displayUrl ?: fallbackOriginalUrl ?: thumbUrl
+    val usingLocal = localUri != null && !localFailed
+    val usingCachedOriginal = !usingLocal && cachedOriginalFile != null && cachedOriginalFile.exists()
+    val effectiveData: Any? = when {
+        usingLocal -> localUri
+        usingCachedOriginal -> cachedOriginalFile
+        useFallbackRaw && fallbackOriginalUrl != null -> fallbackOriginalUrl
+        else -> displayUrl ?: fallbackOriginalUrl ?: thumbUrl
     }
-    val effectiveCacheKey = if (useFallbackRaw) {
-        "rawfb_${item.bucketName}_${item.objectKey}"
-    } else {
-        "${cachePrefix}_${item.bucketName}_${item.objectKey}"
+    val effectiveCacheKey = when {
+        usingLocal -> CacheKeyUtils.coilCacheKey("local", item.bucketName, item.objectKey, item.eTag)
+        usingCachedOriginal -> CacheKeyUtils.coilCacheKey("rawcache", item.bucketName, item.objectKey, item.eTag)
+        useFallbackRaw -> CacheKeyUtils.coilCacheKey("rawfb", item.bucketName, item.objectKey, item.eTag)
+        else -> CacheKeyUtils.coilCacheKey(cachePrefix, item.bucketName, item.objectKey, item.eTag)
+    }
+    val thumbCacheKey = remember(item.bucketName, item.objectKey, item.eTag) {
+        CacheKeyUtils.coilCacheKey("thumb", item.bucketName, item.objectKey, item.eTag)
     }
 
     Box(
@@ -1289,12 +1433,12 @@ private fun ZoomableCloudImage(
                 rotationZ = animatedRotation,
             )
 
-        if (!hdLoaded && thumbUrl != null) {
+        if (!hdLoaded && !usingLocal && thumbUrl != null) {
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(thumbUrl)
-                    .diskCacheKey("thumb_${item.bucketName}_${item.objectKey}")
-                    .memoryCacheKey("thumb_${item.bucketName}_${item.objectKey}")
+                    .diskCacheKey(thumbCacheKey)
+                    .memoryCacheKey(thumbCacheKey)
                     .build(),
                 contentDescription = null,
                 contentScale = ContentScale.Fit,
@@ -1304,7 +1448,7 @@ private fun ZoomableCloudImage(
 
         AsyncImage(
             model = ImageRequest.Builder(context)
-                .data(effectiveUrl)
+                .data(effectiveData)
                 .size(Size(4096, 4096))
                 .diskCacheKey(effectiveCacheKey)
                 .memoryCacheKey(effectiveCacheKey)
@@ -1320,7 +1464,10 @@ private fun ZoomableCloudImage(
                         hdLoading = false
                     }
                     is AsyncImagePainter.State.Error -> {
-                        if (!useFallbackRaw && fallbackOriginalUrl != null && fallbackOriginalUrl != displayUrl) {
+                        if (usingLocal) {
+                            localFailed = true
+                            onLocalUriFailed()
+                        } else if (!useFallbackRaw && fallbackOriginalUrl != null && fallbackOriginalUrl != displayUrl) {
                             useFallbackRaw = true
                         } else {
                             hdLoading = false
@@ -1348,33 +1495,143 @@ private fun ZoomableCloudImage(
 @Composable
 private fun VideoPlayerSurface(
     uri: Uri,
+    fallbackUri: Uri?,
+    cacheKey: String,
+    posterModel: Any?,
+    posterCacheKey: String,
     isActive: Boolean,
     loop: Boolean,
     showControls: Boolean,
+    onLocalFallback: () -> Unit,
+    onPlaybackEnded: () -> Unit,
+    onSingleTap: () -> Unit,
+) {
+    // When not the active page (e.g. Pager offscreen neighbor), never instantiate or prepare ExoPlayer.
+    // Display the Coil-cached first-frame poster instead to eliminate background video buffering.
+    if (!isActive) {
+        val context = LocalContext.current
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onSingleTap,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (posterModel != null) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(posterModel)
+                        .apply {
+                            if (posterCacheKey.isNotBlank()) {
+                                diskCacheKey(posterCacheKey)
+                                memoryCacheKey(posterCacheKey)
+                            }
+                        }
+                        .build(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.48f))
+                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayCircle,
+                    contentDescription = "播放视频",
+                    tint = Color.White,
+                    modifier = Modifier.size(34.dp),
+                )
+            }
+        }
+        return
+    }
+
+    ActiveExoPlayerSurface(
+        uri = uri,
+        fallbackUri = fallbackUri,
+        cacheKey = cacheKey,
+        loop = loop,
+        showControls = showControls,
+        onLocalFallback = onLocalFallback,
+        onPlaybackEnded = onPlaybackEnded,
+        onSingleTap = onSingleTap,
+    )
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+@Composable
+private fun ActiveExoPlayerSurface(
+    uri: Uri,
+    fallbackUri: Uri?,
+    cacheKey: String,
+    loop: Boolean,
+    showControls: Boolean,
+    onLocalFallback: () -> Unit,
     onPlaybackEnded: () -> Unit,
     onSingleTap: () -> Unit,
 ) {
     val context = LocalContext.current
-    val exoPlayer = remember(uri) {
-        val client = (context.applicationContext as com.xuan.osscloudalbum.OssCloudAlbumApp)
-            .container.traffic.mediaClient
-        val http = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(client)
-        val sources = androidx.media3.datasource.DefaultDataSource.Factory(context, http)
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(sources))
-            .build().apply {
-            setMediaItem(MediaItem.fromUri(uri))
-            repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-            prepare()
-            playWhenReady = isActive
+    var useFallback by remember(uri, fallbackUri) { mutableStateOf(false) }
+    val effectiveUri = if (useFallback && fallbackUri != null) fallbackUri else uri
+    val isRemoteHttp = effectiveUri.scheme.equals("http", ignoreCase = true) ||
+        effectiveUri.scheme.equals("https", ignoreCase = true)
+
+    val exoPlayer = remember(effectiveUri, cacheKey) {
+        val container = (context.applicationContext as OssCloudAlbumApp).container
+        val mediaSourceFactory = if (isRemoteHttp) {
+            container.createCachedVideoMediaSourceFactory(context)
+        } else {
+            container.createLocalVideoMediaSourceFactory(context)
         }
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                3_000, // minBufferMs
+                15_000, // maxBufferMs
+                1_500, // bufferForPlaybackMs
+                3_000, // bufferForPlaybackAfterRebufferMs
+            )
+            .build()
+        val mediaItem = if (isRemoteHttp && cacheKey.isNotBlank()) {
+            MediaItem.Builder()
+                .setUri(effectiveUri)
+                .setCustomCacheKey(cacheKey)
+                .build()
+        } else {
+            MediaItem.fromUri(effectiveUri)
+        }
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
+            .build()
+            .apply {
+                setMediaItem(mediaItem)
+                repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                prepare()
+                playWhenReady = true
+            }
     }
 
-    DisposableEffect(exoPlayer, onPlaybackEnded) {
+    DisposableEffect(exoPlayer, onPlaybackEnded, fallbackUri, useFallback) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
                     onPlaybackEnded()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (!useFallback && fallbackUri != null && !isRemoteHttp) {
+                    onLocalFallback()
+                    useFallback = true
                 }
             }
         }
@@ -1384,11 +1641,7 @@ private fun VideoPlayerSurface(
         }
     }
 
-    LaunchedEffect(isActive) {
-        if (isActive) exoPlayer.play() else exoPlayer.pause()
-    }
-
-    DisposableEffect(uri) {
+    DisposableEffect(exoPlayer) {
         onDispose { exoPlayer.release() }
     }
 

@@ -2,15 +2,19 @@ package com.xuan.osscloudalbum.util
 
 import android.content.Context
 import android.location.Geocoder
+import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
+import com.xuan.osscloudalbum.OssCloudAlbumApp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Request
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
-import android.media.MediaDataSource
-import com.xuan.osscloudalbum.OssCloudAlbumApp
-import okhttp3.Request
 import java.io.IOException
 import java.util.Locale
 import kotlin.math.abs
@@ -55,10 +59,15 @@ data class MediaDetailedInfo(
 
 object MediaInspector {
 
+    private val HEAVY_CONTAINER_EXTS = setOf("HEIC", "HEIF", "DNG", "AVIF")
+
     /**
      * Inspects EXIF / GPS / Camera parameters of a cloud photo, Live Photo, or video.
-     * Uses fast 512KB HTTP Range header probing first for instant response (<100ms),
-     * falling back to full cached file for HEIC/DNG/MP4 containers when needed.
+     * Priority order (minimizing egress traffic):
+     * 1. Local MediaStore URI (0 network traffic)
+     * 2. Existing cached original file in `cloud_originals` (0 network traffic)
+     * 3. Fast 512 KB HTTP Range header probe (JPEG/WEBP/PNG)
+     * 4. Lightweight OSS `image/info` JSON (~1-3 KB, covers remote HEIC/HEIF/DNG without downloading 20 MB originals)
      */
     suspend fun inspectCloudMedia(
         context: Context,
@@ -72,7 +81,10 @@ object MediaInspector {
         companionSizeBytes: Long,
         fallbackTakenMillis: Long,
         presignedOriginalUrl: String?,
-        downloadFullFileFallback: suspend () -> File,
+        presignedImageInfoUrl: String? = null,
+        localUri: Uri? = null,
+        existingCachedFile: File? = null,
+        onLocalUriFailed: () -> Unit = {},
     ): MediaDetailedInfo = withContext(Dispatchers.IO) {
         val ext = fileName.substringAfterLast('.', "").uppercase(Locale.ROOT)
         val typeLabel = when {
@@ -91,14 +103,48 @@ object MediaInspector {
                 typeLabel = typeLabel,
                 primarySizeBytes = primarySizeBytes,
                 defaultDate = defaultDate,
+                localUri = localUri,
                 presignedOriginalUrl = presignedOriginalUrl,
+                onLocalUriFailed = onLocalUriFailed,
             )
         }
 
-        // 1. Try fast 512KB HTTP Range read for JPEG/WEBP/PNG
+        // 1. Try local MediaStore URI first (0 public egress traffic)
         var exif: ExifInterface? = null
+        if (localUri != null) {
+            exif = readExifFromLocalUri(context, localUri)
+            if (exif == null) {
+                onLocalUriFailed()
+            }
+        }
+
+        // 2. Reuse already-cached original file if present (0 public egress traffic)
+        if (exif == null && existingCachedFile != null && existingCachedFile.exists() && existingCachedFile.length() > 0L) {
+            exif = runCatching { ExifInterface(existingCachedFile) }.getOrNull()
+        }
+
+        // 3. Try lightweight OSS `image/info` first for remote HEIC/HEIF/DNG/AVIF (avoids 20MB full download)
+        if (exif == null && ext in HEAVY_CONTAINER_EXTS && !presignedImageInfoUrl.isNullOrBlank()) {
+            val infoFromOss = fetchAndParseOssImageInfo(
+                context = context,
+                imageInfoUrl = presignedImageInfoUrl,
+                fileName = fileName,
+                companionVideoName = companionVideoName,
+                bucketName = bucketName,
+                objectKey = objectKey,
+                typeLabel = typeLabel,
+                primarySizeBytes = primarySizeBytes,
+                companionSizeBytes = companionSizeBytes,
+                defaultDate = defaultDate,
+            )
+            if (infoFromOss != null) {
+                return@withContext infoFromOss
+            }
+        }
+
+        // 4. Try fast 512 KB HTTP Range read for JPEG/WEBP/PNG
         val canTryPartialRange = ext in setOf("JPG", "JPEG", "WEBP", "PNG") && !presignedOriginalUrl.isNullOrBlank()
-        if (canTryPartialRange) {
+        if (exif == null && canTryPartialRange) {
             val headerBytes = runCatching { fetchRangeBytes(context, presignedOriginalUrl!!, 0, 512 * 1024) }.getOrNull()
             if (headerBytes != null && headerBytes.size > 128) {
                 try {
@@ -115,12 +161,22 @@ object MediaInspector {
             }
         }
 
-        // 2. Fallback to full cached file (covers HEIC, DNG, or JPEGs with non-standard header offset)
-        if (exif == null) {
-            try {
-                val file = downloadFullFileFallback()
-                exif = ExifInterface(file)
-            } catch (_: Exception) {
+        // 5. Fallback to lightweight OSS `image/info` JSON for any remaining image format (<19MB)
+        if (exif == null && !presignedImageInfoUrl.isNullOrBlank()) {
+            val infoFromOss = fetchAndParseOssImageInfo(
+                context = context,
+                imageInfoUrl = presignedImageInfoUrl,
+                fileName = fileName,
+                companionVideoName = companionVideoName,
+                bucketName = bucketName,
+                objectKey = objectKey,
+                typeLabel = typeLabel,
+                primarySizeBytes = primarySizeBytes,
+                companionSizeBytes = companionSizeBytes,
+                defaultDate = defaultDate,
+            )
+            if (infoFromOss != null) {
+                return@withContext infoFromOss
             }
         }
 
@@ -137,6 +193,48 @@ object MediaInspector {
             )
         }
 
+        buildDetailedInfoFromExif(
+            context = context,
+            exif = exif,
+            fileName = fileName,
+            companionVideoName = companionVideoName,
+            bucketName = bucketName,
+            objectKey = objectKey,
+            typeLabel = typeLabel,
+            primarySizeBytes = primarySizeBytes,
+            companionSizeBytes = companionSizeBytes,
+            defaultDate = defaultDate,
+        )
+    }
+
+    private fun readExifFromLocalUri(context: Context, uri: Uri): ExifInterface? {
+        val targetUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { MediaStore.setRequireOriginal(uri) }.getOrDefault(uri)
+        } else {
+            uri
+        }
+        val stream = runCatching { context.contentResolver.openInputStream(targetUri) }.getOrNull()
+            ?: runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
+            ?: return null
+        return try {
+            stream.use { ExifInterface(it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildDetailedInfoFromExif(
+        context: Context,
+        exif: ExifInterface,
+        fileName: String,
+        companionVideoName: String?,
+        bucketName: String,
+        objectKey: String,
+        typeLabel: String,
+        primarySizeBytes: Long,
+        companionSizeBytes: Long,
+        defaultDate: String,
+    ): MediaDetailedInfo {
         val make = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim()
         val model = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim()
         val deviceText = buildDeviceName(make, model)
@@ -146,17 +244,7 @@ object MediaInspector {
             .takeIf { it > 0 } ?: exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
         val height = exif.getAttributeInt(ExifInterface.TAG_PIXEL_Y_DIMENSION, 0)
             .takeIf { it > 0 } ?: exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
-        val dimensionsText = if (width > 0 && height > 0) {
-            val mp = (width.toLong() * height.toLong()) / 10_000.0
-            val mpLabel = if (mp >= 100.0) {
-                "${(mp / 100.0).roundToInt() * 100} 万像素"
-            } else {
-                String.format(Locale.CHINA, "%.0f 万像素", mp)
-            }
-            "$width × $height · $mpLabel"
-        } else {
-            null
-        }
+        val dimensionsText = formatDimensions(width, height)
 
         val focal35 = exif.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0)
         val focalRaw = exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, 0.0)
@@ -203,7 +291,7 @@ object MediaInspector {
             null
         }
 
-        MediaDetailedInfo(
+        return MediaDetailedInfo(
             fileName = fileName,
             companionVideoName = companionVideoName,
             bucketName = bucketName,
@@ -227,6 +315,177 @@ object MediaInspector {
         )
     }
 
+    private fun fetchAndParseOssImageInfo(
+        context: Context,
+        imageInfoUrl: String,
+        fileName: String,
+        companionVideoName: String?,
+        bucketName: String,
+        objectKey: String,
+        typeLabel: String,
+        primarySizeBytes: Long,
+        companionSizeBytes: Long,
+        defaultDate: String,
+    ): MediaDetailedInfo? {
+        return try {
+            val client = (context.applicationContext as OssCloudAlbumApp).container.traffic.mediaClient
+            val request = Request.Builder().url(imageInfoUrl).build()
+            val bodyText = client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                response.body?.string() ?: return null
+            }
+            val parsed = parseOssImageInfoJson(
+                jsonText = bodyText,
+                fileName = fileName,
+                companionVideoName = companionVideoName,
+                bucketName = bucketName,
+                objectKey = objectKey,
+                typeLabel = typeLabel,
+                primarySizeBytes = primarySizeBytes,
+                companionSizeBytes = companionSizeBytes,
+                defaultDate = defaultDate,
+            ) ?: return null
+            if (parsed.hasGps) {
+                val address = reverseGeocodeChina(context, parsed.latitude!!, parsed.longitude!!)
+                if (address != null) parsed.copy(locationAddress = address) else parsed
+            } else {
+                parsed
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Parses Aliyun OSS `x-oss-process=image/info` JSON metadata without downloading the image body.
+     */
+    fun parseOssImageInfoJson(
+        jsonText: String,
+        fileName: String,
+        companionVideoName: String?,
+        bucketName: String,
+        objectKey: String,
+        typeLabel: String,
+        primarySizeBytes: Long,
+        companionSizeBytes: Long,
+        defaultDate: String,
+    ): MediaDetailedInfo? {
+        return try {
+            val root = JSONObject(jsonText)
+            fun valueOf(key: String): String? {
+                val obj = root.optJSONObject(key)
+                val v = obj?.optString("value")?.trim()
+                if (!v.isNullOrEmpty()) return v
+                val direct = root.optString(key).trim()
+                return direct.takeIf { it.isNotEmpty() && !it.startsWith("{") }
+            }
+
+            val width = valueOf("ImageWidth")?.toIntOrNull() ?: 0
+            val height = valueOf("ImageHeight")?.toIntOrNull() ?: 0
+            val make = valueOf("Make")
+            val model = valueOf("Model")
+            val lens = valueOf("LensModel")
+            val deviceText = buildDeviceName(make, model)
+
+            val focal35 = valueOf("FocalLengthIn35mmFilm")?.let { parseRational(it)?.roundToInt() } ?: 0
+            val focalRaw = valueOf("FocalLength")?.let { parseRational(it) } ?: 0.0
+            val focalText = when {
+                focal35 > 0 -> "${focal35}mm"
+                focalRaw > 0.0 -> String.format(Locale.US, "%.1fmm", focalRaw)
+                else -> null
+            }
+
+            val fNumber = valueOf("FNumber")?.let { parseRational(it) } ?: 0.0
+            val apertureText = if (fNumber > 0.0) {
+                String.format(Locale.US, "f/%.2f", fNumber).trimEnd('0').trimEnd('.')
+            } else {
+                null
+            }
+
+            val exposureSec = valueOf("ExposureTime")?.let { parseRational(it) } ?: 0.0
+            val shutterText = formatExposureTime(exposureSec)
+
+            val iso = valueOf("ISOSpeedRatings") ?: valueOf("PhotographicSensitivity")
+            val isoText = iso?.takeIf { it.isNotBlank() }?.let { "ISO $it" }
+
+            val rawDate = valueOf("DateTimeOriginal") ?: valueOf("DateTime")
+            val formattedDate = formatExifDateString(rawDate) ?: defaultDate
+
+            val lat = parseOssGpsCoordinate(valueOf("GPSLatitude"), valueOf("GPSLatitudeRef"))
+            val lng = parseOssGpsCoordinate(valueOf("GPSLongitude"), valueOf("GPSLongitudeRef"))
+            val alt = valueOf("GPSAltitude")?.let { parseRational(it) }
+
+            val hasAnyInfo = width > 0 || height > 0 || deviceText != null || focalText != null ||
+                apertureText != null || shutterText != null || isoText != null || lat != null
+            if (!hasAnyInfo) return null
+
+            MediaDetailedInfo(
+                fileName = fileName,
+                companionVideoName = companionVideoName,
+                bucketName = bucketName,
+                objectKey = objectKey,
+                mediaTypeLabel = typeLabel,
+                primarySizeBytes = primarySizeBytes,
+                companionSizeBytes = companionSizeBytes,
+                dateTimeText = formattedDate,
+                deviceModel = deviceText,
+                lensModel = lens,
+                dimensionsText = formatDimensions(width, height),
+                focalLengthText = focalText,
+                apertureText = apertureText,
+                shutterSpeedText = shutterText,
+                isoText = isoText,
+                latitude = lat,
+                longitude = lng,
+                altitudeMeters = alt,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun parseRational(raw: String): Double? {
+        val cleaned = raw.trim().substringBefore(' ')
+        if (cleaned.isEmpty()) return null
+        return if ('/' in cleaned) {
+            val parts = cleaned.split('/')
+            if (parts.size != 2) return null
+            val num = parts[0].trim().toDoubleOrNull() ?: return null
+            val den = parts[1].trim().toDoubleOrNull() ?: return null
+            if (den == 0.0) null else num / den
+        } else {
+            cleaned.toDoubleOrNull()
+        }
+    }
+
+    private val DMS_NUMBER_REGEX = Regex("""(\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)""")
+
+    internal fun parseOssGpsCoordinate(rawCoord: String?, rawRef: String?): Double? {
+        if (rawCoord.isNullOrBlank()) return null
+        val nums = DMS_NUMBER_REGEX.findAll(rawCoord)
+            .mapNotNull { parseRational(it.groupValues[1]) }
+            .toList()
+        val magnitude = when {
+            nums.size >= 3 -> nums[0] + nums[1] / 60.0 + nums[2] / 3600.0
+            nums.size == 1 -> nums[0]
+            else -> return null
+        }
+        val ref = rawRef?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        val sign = if (ref.startsWith("S") || ref.startsWith("W")) -1.0 else 1.0
+        return magnitude * sign
+    }
+
+    private fun formatDimensions(width: Int, height: Int): String? {
+        if (width <= 0 || height <= 0) return null
+        val mp = (width.toLong() * height.toLong()) / 10_000.0
+        val mpLabel = if (mp >= 100.0) {
+            "${(mp / 100.0).roundToInt() * 100} 万像素"
+        } else {
+            String.format(Locale.CHINA, "%.0f 万像素", mp)
+        }
+        return "$width × $height · $mpLabel"
+    }
+
     private fun inspectVideoMetadata(
         context: Context,
         fileName: String,
@@ -235,9 +494,11 @@ object MediaInspector {
         typeLabel: String,
         primarySizeBytes: Long,
         defaultDate: String,
+        localUri: Uri?,
         presignedOriginalUrl: String?,
+        onLocalUriFailed: () -> Unit,
     ): MediaDetailedInfo {
-        if (presignedOriginalUrl.isNullOrBlank()) {
+        if (localUri == null && presignedOriginalUrl.isNullOrBlank()) {
             return MediaDetailedInfo(
                 fileName = fileName,
                 bucketName = bucketName,
@@ -250,29 +511,49 @@ object MediaInspector {
 
         val retriever = MediaMetadataRetriever()
         return try {
-            // The platform URL retriever hides network reads. Serve its seeks from measured ranges.
-            retriever.setDataSource(object : MediaDataSource() {
-                private var start = -1L
-                private var chunk = byteArrayOf()
-
-                override fun getSize() = primarySizeBytes.takeIf { it > 0 } ?: -1L
-                override fun close() = Unit
-
-                @Synchronized
-                override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-                    if (size == 0) return 0
-                    if (primarySizeBytes > 0 && position >= primarySizeBytes) return -1
-                    if (position !in start until start + chunk.size) {
-                        chunk = fetchRangeBytes(context, presignedOriginalUrl, position, 128 * 1024)
-                        start = position
-                    }
-                    val from = (position - start).toInt()
-                    val length = minOf(size, chunk.size - from)
-                    if (length <= 0) return -1
-                    chunk.copyInto(buffer, offset, from, from + length)
-                    return length
+            var usedLocal = false
+            if (localUri != null) {
+                usedLocal = runCatching {
+                    retriever.setDataSource(context, localUri)
+                    true
+                }.getOrDefault(false)
+                if (!usedLocal) {
+                    onLocalUriFailed()
                 }
-            })
+            }
+            if (!usedLocal) {
+                val url = presignedOriginalUrl ?: return MediaDetailedInfo(
+                    fileName = fileName,
+                    bucketName = bucketName,
+                    objectKey = objectKey,
+                    mediaTypeLabel = typeLabel,
+                    primarySizeBytes = primarySizeBytes,
+                    dateTimeText = defaultDate,
+                )
+                // The platform URL retriever hides network reads. Serve its seeks from measured ranges.
+                retriever.setDataSource(object : MediaDataSource() {
+                    private var start = -1L
+                    private var chunk = byteArrayOf()
+
+                    override fun getSize() = primarySizeBytes.takeIf { it > 0 } ?: -1L
+                    override fun close() = Unit
+
+                    @Synchronized
+                    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                        if (size == 0) return 0
+                        if (primarySizeBytes > 0 && position >= primarySizeBytes) return -1
+                        if (position !in start until start + chunk.size) {
+                            chunk = fetchRangeBytes(context, url, position, 128 * 1024)
+                            start = position
+                        }
+                        val from = (position - start).toInt()
+                        val length = minOf(size, chunk.size - from)
+                        if (length <= 0) return -1
+                        chunk.copyInto(buffer, offset, from, from + length)
+                        return length
+                    }
+                })
+            }
             val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L

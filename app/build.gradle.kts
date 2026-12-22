@@ -16,8 +16,8 @@ android {
         // Universal Android compatibility: Android 8.0 (API 26) through Android 15+ (API 35), all ABIs
         minSdk = 26
         targetSdk = 35
-        versionCode = 103
-        versionName = "1.2.0"
+        versionCode = 104
+        versionName = "1.3.0"
     }
 
     val keystorePropsFile = rootProject.file("keystore/keystore.properties")
@@ -108,9 +108,11 @@ dependencies {
     implementation(libs.androidx.exifinterface)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.ui)
+    implementation(libs.androidx.media3.datasource)
+    implementation(libs.androidx.media3.datasource.okhttp)
+    implementation(libs.androidx.media3.database)
     implementation(libs.aliyun.oss.sdk)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("androidx.media3:media3-datasource-okhttp:${libs.versions.media3.get()}")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
