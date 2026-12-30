@@ -150,10 +150,13 @@ fun BoxScope.TimelineFastScroller(
     // Hide scrollbar if entire album fits within ~1.5 screens
     if (rowMapping.totalRows <= visibleRowEstimate + 3 || rowMapping.rowToFirstItem.isEmpty()) return
 
-    val passiveFraction by remember(gridState, rowMapping) {
+    val passiveFraction by remember(gridState, rowMapping, visibleRowEstimate) {
         derivedStateOf {
             val arr = rowMapping.itemToRow
             if (arr.isEmpty()) return@derivedStateOf 0f
+            if (!gridState.canScrollBackward) return@derivedStateOf 0f
+            if (!gridState.canScrollForward) return@derivedStateOf 1f
+
             val firstIdx = gridState.firstVisibleItemIndex.coerceIn(0, arr.size - 1)
             val firstRow = arr[firstIdx]
             val firstVisibleInfo = gridState.layoutInfo.visibleItemsInfo.firstOrNull()
@@ -176,10 +179,10 @@ fun BoxScope.TimelineFastScroller(
     val thumbHeightDp = 44.dp
     val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
 
-    val scrollTargetChannel = remember { Channel<Int>(Channel.CONFLATED) }
+    val scrollTargetChannel = remember { Channel<Pair<Int, Int>>(Channel.CONFLATED) }
     LaunchedEffect(scrollTargetChannel, gridState) {
-        for (targetIndex in scrollTargetChannel) {
-            gridState.scrollToItem(targetIndex)
+        for ((targetIndex, targetOffsetPx) in scrollTargetChannel) {
+            gridState.scrollToItem(targetIndex, targetOffsetPx)
         }
     }
 
@@ -200,7 +203,8 @@ fun BoxScope.TimelineFastScroller(
             val maxItemIdx = (totalItems - 1).coerceAtLeast(0)
             val rowStarts = rowMapping.rowToFirstItem
             if (isDragging && rowStarts.isNotEmpty()) {
-                val targetRow = (activeFraction * (rowStarts.size - 1))
+                val scrollableRows = (rowStarts.size - visibleRowEstimate).coerceAtLeast(1)
+                val targetRow = (activeFraction * scrollableRows)
                     .roundToInt()
                     .coerceIn(0, rowStarts.size - 1)
                 rowStarts[targetRow].coerceIn(0, maxItemIdx)
@@ -211,6 +215,9 @@ fun BoxScope.TimelineFastScroller(
     }
 
     val latestPassiveFraction by rememberUpdatedState(passiveFraction)
+    val latestRowMapping by rememberUpdatedState(rowMapping)
+    val latestTotalItems by rememberUpdatedState(totalItems)
+    val latestVisibleRows by rememberUpdatedState(visibleRowEstimate)
 
     val currentDateText by remember(activeItemIndex, totalItems, contentKey) {
         derivedStateOf {
@@ -295,13 +302,13 @@ fun BoxScope.TimelineFastScroller(
                 .width(38.dp)
                 .fillMaxHeight()
                 .onSizeChanged { trackHeightPx = it.height }
-                .pointerInput(totalItems, rowMapping) {
+                .pointerInput(gridState) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val trackSpan = (size.height - thumbHeightPx).coerceAtLeast(1f)
                         val currentThumbCenterY = latestPassiveFraction * trackSpan + thumbHeightPx / 2f
-                        // Only capture touches landing on/near the thumb handle so 4th-column photo taps pass through cleanly
-                        val nearThumb = kotlin.math.abs(down.position.y - currentThumbCenterY) <= thumbHeightPx * 0.85f
+                        // Generous hit area around the thumb handle while letting 4th-column photo taps pass through
+                        val nearThumb = kotlin.math.abs(down.position.y - currentThumbCenterY) <= thumbHeightPx * 1.15f
                         if (!nearThumb) return@awaitEachGesture
 
                         down.consume()
@@ -309,18 +316,45 @@ fun BoxScope.TimelineFastScroller(
                         lastHapticYearMonth = -1
 
                         fun updateScrubPosition(pointerY: Float) {
-                            val rowStarts = rowMapping.rowToFirstItem
-                            if (rowStarts.isEmpty() || totalItems <= 0) return
+                            val rowStarts = latestRowMapping.rowToFirstItem
+                            val curTotal = latestTotalItems
+                            if (rowStarts.isEmpty() || curTotal <= 0) return
+
                             val newFrac = ((pointerY - thumbHeightPx / 2f) / trackSpan).coerceIn(0f, 1f)
                             dragFraction = newFrac
-                            val scrollableRows = (rowStarts.size - 1).coerceAtLeast(1)
-                            val targetRow = (newFrac * scrollableRows).roundToInt()
-                                .coerceIn(0, rowStarts.size - 1)
-                            val targetIdx = rowStarts[targetRow].coerceIn(0, (totalItems - 1).coerceAtLeast(0))
-                            scrollTargetChannel.trySend(targetIdx)
+
+                            if (newFrac >= 0.995f) {
+                                // Snap cleanly all the way to the absolute bottom of the grid
+                                val lastIdx = (curTotal - 1).coerceAtLeast(0)
+                                scrollTargetChannel.trySend(lastIdx to 10_000)
+                                val millis = latestDateMillisForItem(lastIdx)
+                                if (millis != null) {
+                                    val zdt = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault())
+                                    val ym = zdt.year * 12 + zdt.monthValue
+                                    if (lastHapticYearMonth != -1 && ym != lastHapticYearMonth) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    lastHapticYearMonth = ym
+                                }
+                                return
+                            }
+
+                            val scrollableRows = (rowStarts.size - latestVisibleRows).coerceAtLeast(1)
+                            val exactRow = newFrac * scrollableRows
+                            val targetRow = exactRow.toInt().coerceIn(0, rowStarts.size - 1)
+                            val subRowFrac = (exactRow - targetRow).coerceIn(0f, 0.99f)
+                            val targetIdx = rowStarts[targetRow].coerceIn(0, (curTotal - 1).coerceAtLeast(0))
+
+                            // Estimate typical row height in px for silky sub-row pixel-level scrolling
+                            val visibleInfos = gridState.layoutInfo.visibleItemsInfo
+                            val cellHeightPx = visibleInfos
+                                .firstOrNull { !isFullSpanItem(it.index) && it.size.height > 0 }
+                                ?.size?.height ?: 240
+                            val subRowOffsetPx = (subRowFrac * cellHeightPx).roundToInt()
+                            scrollTargetChannel.trySend(targetIdx to subRowOffsetPx)
 
                             val millis = latestDateMillisForItem(targetIdx)
-                                ?: latestDateMillisForItem((targetIdx + 1).coerceAtMost(totalItems - 1))
+                                ?: latestDateMillisForItem((targetIdx + 1).coerceAtMost((curTotal - 1).coerceAtLeast(0)))
                             if (millis != null) {
                                 val zdt = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault())
                                 val ym = zdt.year * 12 + zdt.monthValue

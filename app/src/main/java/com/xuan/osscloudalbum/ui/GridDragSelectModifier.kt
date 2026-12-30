@@ -51,7 +51,6 @@ fun <K : Any> Modifier.photoGridDragSelect(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    val startPadPx = with(density) { startContentPadding.toPx() }
     val hitSlopInflatePx = with(density) { 4.dp.toPx() }
     val topEdgeZonePx = with(density) { (topSafeInset + 58.dp).toPx() }
     val bottomInsetPx = with(density) { (bottomSafeInset + 58.dp).toPx() }
@@ -71,22 +70,22 @@ fun <K : Any> Modifier.photoGridDragSelect(
     return this.pointerInput(gridState) {
         val touchSlop = viewConfiguration.touchSlop
         val longPressTimeoutMs = 260L
-        val holdJitterTolerancePx = touchSlop * 1.5f
-        val fastSlideSlopPx = touchSlop * 0.7f
+        val holdJitterTolerancePx = touchSlop * 1.6f
+        val fastSlideSlopPx = touchSlop * 0.65f
 
         fun findSelectableItemIndexAt(pos: Offset, allowNearestFallback: Boolean): Int? {
             val layout = gridState.layoutInfo
             val visible = layout.visibleItemsInfo
             if (visible.isEmpty()) return null
-            val beforePad = layout.beforeContentPadding
 
-            // 1. Exact (or gap-inflated) bounding box hit test on selectable photo tiles
+            // `info.offset` is already relative to the LazyVerticalGrid container top-left
+            // (contentPadding is already included in info.offset).
             for (info in visible) {
                 if (latestKeyForIndex(info.index) == null) continue
-                val left = info.offset.x + startPadPx - hitSlopInflatePx
-                val top = info.offset.y + beforePad - hitSlopInflatePx
-                val right = info.offset.x + startPadPx + info.size.width + hitSlopInflatePx
-                val bottom = info.offset.y + beforePad + info.size.height + hitSlopInflatePx
+                val left = info.offset.x.toFloat() - hitSlopInflatePx
+                val top = info.offset.y.toFloat() - hitSlopInflatePx
+                val right = info.offset.x.toFloat() + info.size.width + hitSlopInflatePx
+                val bottom = info.offset.y.toFloat() + info.size.height + hitSlopInflatePx
                 if (pos.x in left..right && pos.y in top..bottom) {
                     return info.index
                 }
@@ -94,13 +93,13 @@ fun <K : Any> Modifier.photoGridDragSelect(
 
             if (!allowNearestFallback) return null
 
-            // 2. While actively dragging across date headers or side margins, snap to closest visible photo tile
+            // While actively dragging across date headers or side margins, snap to closest visible photo tile
             var bestInfo: LazyGridItemInfo? = null
             var bestDistSq = Float.MAX_VALUE
             for (info in visible) {
                 if (latestKeyForIndex(info.index) == null) continue
-                val cx = info.offset.x + startPadPx + info.size.width * 0.5f
-                val cy = info.offset.y + beforePad + info.size.height * 0.5f
+                val cx = info.offset.x + info.size.width * 0.5f
+                val cy = info.offset.y + info.size.height * 0.5f
                 val dx = pos.x - cx
                 val dy = pos.y - cy
                 // Weight Y distance stronger so row transitions feel crisp and predictable
@@ -176,7 +175,7 @@ fun <K : Any> Modifier.photoGridDragSelect(
                     val dist = Offset(dx, dy).getDistance()
                     val activeSlop = if (latestIsSelectionMode) fastSlideSlopPx else holdJitterTolerancePx
                     if (dist > activeSlop) {
-                        if (latestIsSelectionMode && abs(dx) > abs(dy) * 0.65f) {
+                        if (latestIsSelectionMode && abs(dx) > abs(dy) * 0.55f) {
                             // Instant horizontal / diagonal slide-to-select in selection mode!
                             change.consume()
                             dragLocked = true
