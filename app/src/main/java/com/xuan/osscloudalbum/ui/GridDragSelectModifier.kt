@@ -69,25 +69,26 @@ fun <K : Any> Modifier.photoGridDragSelect(
 
     return this.pointerInput(gridState) {
         val touchSlop = viewConfiguration.touchSlop
-        val longPressTimeoutMs = 260L
+        val longPressTimeoutMs = 220L
         val holdJitterTolerancePx = touchSlop * 1.6f
-        val fastSlideSlopPx = touchSlop * 0.65f
+        val fastSlideSlopPx = touchSlop * 0.6f
 
-        fun findSelectableItemIndexAt(pos: Offset, allowNearestFallback: Boolean): Int? {
+        fun findSelectableItemInfoAt(pos: Offset, allowNearestFallback: Boolean): LazyGridItemInfo? {
             val layout = gridState.layoutInfo
             val visible = layout.visibleItemsInfo
             if (visible.isEmpty()) return null
+            // `info.offset.y` is in content space (after beforeContentPadding = -viewportStartOffset),
+            // whereas `pos.y` is in the LazyVerticalGrid container space.
+            val topOffsetPx = -layout.viewportStartOffset.toFloat()
 
-            // `info.offset` is already relative to the LazyVerticalGrid container top-left
-            // (contentPadding is already included in info.offset).
             for (info in visible) {
                 if (latestKeyForIndex(info.index) == null) continue
                 val left = info.offset.x.toFloat() - hitSlopInflatePx
-                val top = info.offset.y.toFloat() - hitSlopInflatePx
+                val top = info.offset.y.toFloat() + topOffsetPx - hitSlopInflatePx
                 val right = info.offset.x.toFloat() + info.size.width + hitSlopInflatePx
-                val bottom = info.offset.y.toFloat() + info.size.height + hitSlopInflatePx
+                val bottom = info.offset.y.toFloat() + topOffsetPx + info.size.height + hitSlopInflatePx
                 if (pos.x in left..right && pos.y in top..bottom) {
-                    return info.index
+                    return info
                 }
             }
 
@@ -99,7 +100,7 @@ fun <K : Any> Modifier.photoGridDragSelect(
             for (info in visible) {
                 if (latestKeyForIndex(info.index) == null) continue
                 val cx = info.offset.x + info.size.width * 0.5f
-                val cy = info.offset.y + info.size.height * 0.5f
+                val cy = info.offset.y + topOffsetPx + info.size.height * 0.5f
                 val dx = pos.x - cx
                 val dy = pos.y - cy
                 // Weight Y distance stronger so row transitions feel crisp and predictable
@@ -109,8 +110,11 @@ fun <K : Any> Modifier.photoGridDragSelect(
                     bestInfo = info
                 }
             }
-            return bestInfo?.index
+            return bestInfo
         }
+
+        fun findSelectableItemIndexAt(pos: Offset, allowNearestFallback: Boolean): Int? =
+            findSelectableItemInfoAt(pos, allowNearestFallback)?.index
 
         fun applyRangeSelection(
             baseSet: Set<K>,
@@ -143,9 +147,17 @@ fun <K : Any> Modifier.photoGridDragSelect(
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             if (down.isConsumed) return@awaitEachGesture
 
-            val anchorIndex = findSelectableItemIndexAt(down.position, allowNearestFallback = false)
+            val anchorInfo = findSelectableItemInfoAt(down.position, allowNearestFallback = false)
                 ?: return@awaitEachGesture
+            val anchorIndex = anchorInfo.index
             val anchorKey = latestKeyForIndex(anchorIndex) ?: return@awaitEachGesture
+
+            // Check if finger started on the top-right selection checkbox corner (in selection mode,
+            // dragging from the checkbox corner locks 4-way selection immediately in ANY direction!).
+            val topOffsetPx = -gridState.layoutInfo.viewportStartOffset.toFloat()
+            val relX = (down.position.x - anchorInfo.offset.x) / anchorInfo.size.width.coerceAtLeast(1)
+            val relY = (down.position.y - (anchorInfo.offset.y + topOffsetPx)) / anchorInfo.size.height.coerceAtLeast(1)
+            val startedOnCheckboxCorner = latestIsSelectionMode && relX >= 0.58f && relY <= 0.42f
 
             val pointerId: PointerId = down.id
             val downPos = down.position
@@ -154,9 +166,10 @@ fun <K : Any> Modifier.photoGridDragSelect(
             var abortedToNormalGesture = false
 
             // Phase 1: Wait up to `longPressTimeoutMs` for either:
-            // - Horizontal / diagonal slide when already in selection mode -> immediate lock!
-            // - Clear vertical scroll or 2nd finger pinch -> abort cleanly so grid scrolls!
-            // - Stationary hold reaching timeout -> long-press lock!
+            // - Drag from checkbox corner in selection mode -> instant 4-way lock (even straight down)!
+            // - Horizontal / diagonal slide when already in selection mode -> instant 4-way lock!
+            // - Clear vertical scroll (when not on checkbox corner) or 2nd finger pinch -> abort cleanly so grid scrolls!
+            // - Stationary hold reaching timeout (220ms) -> 4-way long-press lock!
             val preLockResult = withTimeoutOrNull(longPressTimeoutMs) {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -175,8 +188,8 @@ fun <K : Any> Modifier.photoGridDragSelect(
                     val dist = Offset(dx, dy).getDistance()
                     val activeSlop = if (latestIsSelectionMode) fastSlideSlopPx else holdJitterTolerancePx
                     if (dist > activeSlop) {
-                        if (latestIsSelectionMode && abs(dx) > abs(dy) * 0.55f) {
-                            // Instant horizontal / diagonal slide-to-select in selection mode!
+                        if (startedOnCheckboxCorner || (latestIsSelectionMode && abs(dx) > abs(dy) * 0.55f)) {
+                            // Instant 4-way slide-to-select!
                             change.consume()
                             dragLocked = true
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
